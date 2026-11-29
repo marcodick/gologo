@@ -1,0 +1,23 @@
+proc draw_sector(arc_step, gap_length, ray_length):
+  repeat 15:
+    fd arc_step
+    rt 2
+  lt 90
+  pu
+  fd gap_length
+  pd
+  fd ray_length
+  pu
+  bk (ray_length+gap_length)
+  rt 90
+  pd
+
+color "red"
+speed 120
+ht
+pensize 6
+pd
+
+record "sun.svg":
+  repeat 12:
+    draw_sector(4,30,40)

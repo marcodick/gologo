@@ -1,0 +1,38 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="-26.24 -26.24 1052.48 1052.48" width="1052" height="1052">
+<title>GoLoGo animation</title>
+<rect x="-26.24" y="-26.24" width="1052.48" height="1052.48" fill="white"/>
+<g fill="none" stroke-linecap="round" stroke-linejoin="round">
+<path d="M33.33 1000L33.33 1000M0 966.67L0 966.67M66.67 1000L66.67 1000M0 933.33L0 933.33M100 1000L100 1000M0 900L0 900M133.33 1000L133.33 1000M0 866.67L0 866.67M166.67 1000L166.67 1000M0 833.33L0 833.33M200 1000L200 1000M0 800L0 800M233.33 1000L233.33 1000M0 766.67L0 766.67M266.67 1000L266.67 1000M0 733.33L0 733.33M300 1000L300 1000M0 700L0 700M333.33 1000L333.33 1000M0 666.67L0 666.67M366.67 1000L366.67 1000M0 633.33L0 633.33M400 1000L400 1000M0 600L0 600M433.33 1000L433.33 1000M0 566.67L0 566.67M466.67 1000L466.67 1000M0 533.33L0 533.33M500 1000L500 1000M0 500L0 500M533.33 1000L533.33 1000M0 466.67L0 466.67M566.67 1000L566.67 1000M0 433.33L0 433.33M600 1000L600 1000M0 400L0 400M633.33 1000L633.33 1000M0 366.67L0 366.67M666.67 1000L666.67 1000M0 333.33L0 333.33M700 1000L700 1000M0 300L0 300M733.33 1000L733.33 1000M0 266.67L0 266.67M766.67 1000L766.67 1000M0 233.33L0 233.33M800 1000L800 1000M0 200L0 200M833.33 1000L833.33 1000M0 166.67L0 166.67M866.67 1000L866.67 1000M0 133.33L0 133.33M900 1000L900 1000M0 100L0 100M933.33 1000L933.33 1000M0 66.67L0 66.67M966.67 1000L966.67 1000M0 33.33L0 33.33M1000 1000L1000 1000M0 0L0 0" stroke="#696969" stroke-width="12"/>
+<path d="M0 1000L0 0M0 1000L1000 1000" stroke="#696969" stroke-width="2"/>
+<line x1="0" y1="0" x2="33.33" y2="1000" stroke="#085af7" stroke-width="2"><set attributeName="visibility" to="hidden" begin="0s" dur="0.5s"/></line>
+<line x1="0" y1="33.33" x2="66.67" y2="1000" stroke="#105aef" stroke-width="2"><set attributeName="visibility" to="hidden" begin="0s" dur="0.975s"/></line>
+<line x1="0" y1="66.67" x2="100" y2="1000" stroke="#185ae7" stroke-width="2"><set attributeName="visibility" to="hidden" begin="0s" dur="1.426s"/></line>
+<line x1="0" y1="100" x2="133.33" y2="1000" stroke="#205adf" stroke-width="2"><set attributeName="visibility" to="hidden" begin="0s" dur="1.855s"/></line>
+<line x1="0" y1="133.33" x2="166.67" y2="1000" stroke="#285ad7" stroke-width="2"><set attributeName="visibility" to="hidden" begin="0s" dur="2.262s"/></line>
+<line x1="0" y1="166.67" x2="200" y2="1000" stroke="#305acf" stroke-width="2"><set attributeName="visibility" to="hidden" begin="0s" dur="2.649s"/></line>
+<line x1="0" y1="200" x2="233.33" y2="1000" stroke="#385ac7" stroke-width="2"><set attributeName="visibility" to="hidden" begin="0s" dur="3.017s"/></line>
+<line x1="0" y1="233.33" x2="266.67" y2="1000" stroke="#405abf" stroke-width="2"><set attributeName="visibility" to="hidden" begin="0s" dur="3.366s"/></line>
+<line x1="0" y1="266.67" x2="300" y2="1000" stroke="#485ab7" stroke-width="2"><set attributeName="visibility" to="hidden" begin="0s" dur="3.698s"/></line>
+<line x1="0" y1="300" x2="333.33" y2="1000" stroke="#505aaf" stroke-width="2"><set attributeName="visibility" to="hidden" begin="0s" dur="4.013s"/></line>
+<line x1="0" y1="333.33" x2="366.67" y2="1000" stroke="#585aa7" stroke-width="2"><set attributeName="visibility" to="hidden" begin="0s" dur="4.312s"/></line>
+<line x1="0" y1="366.67" x2="400" y2="1000" stroke="#605a9f" stroke-width="2"><set attributeName="visibility" to="hidden" begin="0s" dur="4.596s"/></line>
+<line x1="0" y1="400" x2="433.33" y2="1000" stroke="#685a97" stroke-width="2"><set attributeName="visibility" to="hidden" begin="0s" dur="4.867s"/></line>
+<line x1="0" y1="433.33" x2="466.67" y2="1000" stroke="#705a8f" stroke-width="2"><set attributeName="visibility" to="hidden" begin="0s" dur="5.123s"/></line>
+<line x1="0" y1="466.67" x2="500" y2="1000" stroke="#785a87" stroke-width="2"><set attributeName="visibility" to="hidden" begin="0s" dur="5.367s"/></line>
+<line x1="0" y1="500" x2="533.33" y2="1000" stroke="#805a7f" stroke-width="2"><set attributeName="visibility" to="hidden" begin="0s" dur="5.599s"/></line>
+<line x1="0" y1="533.33" x2="566.67" y2="1000" stroke="#885a77" stroke-width="2"><set attributeName="visibility" to="hidden" begin="0s" dur="5.819s"/></line>
+<line x1="0" y1="566.67" x2="600" y2="1000" stroke="#905a6f" stroke-width="2"><set attributeName="visibility" to="hidden" begin="0s" dur="6.028s"/></line>
+<line x1="0" y1="600" x2="633.33" y2="1000" stroke="#985a67" stroke-width="2"><set attributeName="visibility" to="hidden" begin="0s" dur="6.226s"/></line>
+<line x1="0" y1="633.33" x2="666.67" y2="1000" stroke="#a05a5f" stroke-width="2"><set attributeName="visibility" to="hidden" begin="0s" dur="6.415s"/></line>
+<line x1="0" y1="666.67" x2="700" y2="1000" stroke="#a85a57" stroke-width="2"><set attributeName="visibility" to="hidden" begin="0s" dur="6.594s"/></line>
+<line x1="0" y1="700" x2="733.33" y2="1000" stroke="#b05a4f" stroke-width="2"><set attributeName="visibility" to="hidden" begin="0s" dur="6.765s"/></line>
+<line x1="0" y1="733.33" x2="766.67" y2="1000" stroke="#b85a47" stroke-width="2"><set attributeName="visibility" to="hidden" begin="0s" dur="6.926s"/></line>
+<line x1="0" y1="766.67" x2="800" y2="1000" stroke="#c05a3f" stroke-width="2"><set attributeName="visibility" to="hidden" begin="0s" dur="7.08s"/></line>
+<line x1="0" y1="800" x2="833.33" y2="1000" stroke="#c85a37" stroke-width="2"><set attributeName="visibility" to="hidden" begin="0s" dur="7.226s"/></line>
+<line x1="0" y1="833.33" x2="866.67" y2="1000" stroke="#d05a2f" stroke-width="2"><set attributeName="visibility" to="hidden" begin="0s" dur="7.365s"/></line>
+<line x1="0" y1="866.67" x2="900" y2="1000" stroke="#d85a27" stroke-width="2"><set attributeName="visibility" to="hidden" begin="0s" dur="7.497s"/></line>
+<line x1="0" y1="900" x2="933.33" y2="1000" stroke="#e05a1f" stroke-width="2"><set attributeName="visibility" to="hidden" begin="0s" dur="7.622s"/></line>
+<line x1="0" y1="933.33" x2="966.67" y2="1000" stroke="#e85a17" stroke-width="2"><set attributeName="visibility" to="hidden" begin="0s" dur="7.741s"/></line>
+<line x1="0" y1="966.67" x2="1000" y2="1000" stroke="#f05a0f" stroke-width="2"><set attributeName="visibility" to="hidden" begin="0s" dur="7.854s"/></line>
+</g>
+</svg>

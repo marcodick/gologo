@@ -1,0 +1,32 @@
+proc square_and_next_init(len,ratio):
+  speed (40*len)
+  repeat 4:
+    fd len
+    rt 90
+  instant
+  fd (len*ratio)
+  rt (atan(ratio/(1-ratio)))
+
+timelimit 100
+ht
+w = 14
+pensize w
+l = 800
+r = 0.025
+record "nested_square.svg":
+  repeat 17:
+    repeat 3:
+      color "red"
+      square_and_next_init(l,r)
+      l = l * sqrt(r*r+(1-r)*(1-r))
+      color "blue"
+      square_and_next_init(l,r)
+      l = l * sqrt(r*r+(1-r)*(1-r))
+      color "orange"
+      square_and_next_init(l,r)
+      l = l * sqrt(r*r+(1-r)*(1-r))
+      color "green"
+      square_and_next_init(l,r)
+      l = l * sqrt(r*r+(1-r)*(1-r))
+    w = w-0.75
+    pensize w

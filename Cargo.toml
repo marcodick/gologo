@@ -1,0 +1,26 @@
+[workspace]
+resolver = "3"
+members = ["crates/gologo-core", "crates/gologo"]
+
+[workspace.package]
+version = "1.0.0"
+edition = "2024"
+license = "MIT"
+
+# Optimise dependencies (egui especially) even in debug builds, so `cargo run`
+# stays responsive. Our own crates keep full debug info for tests.
+[profile.dev.package."*"]
+opt-level = 2
+
+# The interpreter does real work in the tests (they run all the example programs): optimise it too.
+# (Overflow checks and assertions stay on.)
+[profile.dev.package.gologo-core]
+opt-level = 2
+
+# Small, self-contained release binary.
+[profile.release]
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true

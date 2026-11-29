@@ -1,0 +1,27 @@
+instant
+ht
+n = 30
+scale = 30
+delay = 0.5
+
+record "curve_stitch.svg":
+  pensize 6
+  color "dimgray"
+  i = 1
+  while i <= n:
+    line(i*scale, 0, i*scale, 0)
+    line(0, i*scale, 0, i*scale)
+    i = i + 1
+
+  pensize 1
+  line(0, 0, 0, n*scale)
+  line(0, 0, n*scale, 0)
+
+  pensize 1
+  k = 1
+  while k <= n:
+    wait delay
+    delay = delay * 0.95
+    rgb(k*8, 90, 255-k*8)
+    line(0, (n+1-k)*scale, k*scale, 0)
+    k = k + 1

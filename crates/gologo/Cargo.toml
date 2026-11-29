@@ -1,0 +1,13 @@
+[package]
+name = "gologo"
+description = "GoLoGo: a turtle-graphics language with a canvas, a code editor and SVG animation export."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+gologo-core = { path = "../gologo-core" }
+# OpenGL renderer (not wgpu): half the binary size and works on older hardware.
+eframe = { version = "0.37.0", default-features = false, features = ["glow", "default_fonts", "clipboard", "wayland", "x11"] }
+# File dialogs (the XDG-portal backend: no GTK needed).
+rfd = "0.18.0"

@@ -1,0 +1,63 @@
+# The Mandelbrot set.
+#
+# Split the picture into little squares ("cells"). For each cell pick a point c on the plane (cr is how far right, ci how far up).
+# Start with z = 0 and keep doing z = z * z + c, counting the steps in n. If z gets farther than 2 from the middle, it runs away:
+# color the cell by how many steps that took. If z is still small after `limit` steps, the cell is in the Mandelbrot set: black.
+# z has two parts, zr and zi. z * z + c works out as:
+#   new zr = zr * zr - zi * zi + cr
+#   new zi = 2 * zr * zi + ci
+# To keep the drawing small, a run of cells with the same color is drawn as one line.
+
+instant
+ht
+cols = 480    # cells across
+rows = 360    # cells down
+limit = 100   # the most steps we try for one cell
+size = 1      # how big a cell is
+
+# the part of the plane we look at
+left = -2.15
+right = 1.05
+top = 1.2
+bottom = -1.2
+
+pensize size * 2   # a pen thicker than a cell: no gaps
+row = 0
+while row < rows:
+  ci = top - (top - bottom) * row / (rows - 1)
+  y = (rows / 2 - row) * size
+  run_n = -1       # steps of the line being built
+  run_start = 0    # where that line starts
+  col = 0
+  while col <= cols:
+    if col < cols:
+      cr = left + (right - left) * col / (cols - 1)
+      zr = 0
+      zi = 0
+      n = 0
+      while n < limit and zr * zr + zi * zi <= 4:
+        t = zr * zr - zi * zi + cr
+        zi = 2 * zr * zi + ci
+        zr = t
+        n = n + 1
+    else:
+      n = -1
+    if n != run_n:
+      if run_n >= 0:
+        if run_n == limit:
+          color "black"
+        else:
+          shade = run_n * 24
+          rgb(128 + 127 * sin(shade), 128 + 127 * sin(shade + 120), 128 + 127 * sin(shade + 240))
+        x1 = (run_start - cols / 2) * size
+        x2 = (col - 1 - cols / 2) * size
+        line(x1, y, x2, y)
+      run_n = n
+      run_start = col
+    col = col + 1
+  row = row + 1
+
+# Everything above is drawn already, so all of it is part of the picture from the very start.
+# This block draws nothing more, so the saved SVG is a still picture (not an animation).
+record "mandelbrot.svg":
+  ht

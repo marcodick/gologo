@@ -1,0 +1,35 @@
+# A heart, drawn as a fan of lines from the origin (0, 0) to its edge.
+#
+# The edge of the heart is this curve
+# (the trig functions work in degrees, so t goes from 0 to 360):
+#   x = 16 sin(t)^3
+#   y = 13 cos(t) - 5 cos(2t) - 2 cos(3t) - cos(4t)
+#
+# The origin is inside the heart. The first line goes straight up (north) to the dip at the top.
+# Then the lines turn anticlockwise, a few degrees at a time.
+
+instant
+ht
+scale = 25     # how big the heart is
+step = 0.2       # degrees between one line and the next
+delay = 0.0025  # seconds to wait between two lines
+
+record "heart.svg":
+  color "pink"
+  pensize 2
+  angle = 0    # the direction of the next line (0 is up)
+  t = 0        # walks round the edge of the heart, anticlockwise
+  while t >= -360:
+    x = 16 * sin(t) ^ 3
+    y = 13 * cos(t) - 5 * cos(2 * t) - 2 * cos(3 * t) - cos(4 * t)
+
+    a = acos(y / sqrt(x * x + y * y))
+    if x > 0:
+      a = 360 - a
+
+    if a >= angle and angle < 360:
+      if angle > 0:
+        wait delay
+      line(0, 0, x * scale, y * scale)
+      angle = angle + step
+    t = t - 0.1

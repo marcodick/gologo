@@ -1,0 +1,8 @@
+[package]
+name = "gologo-core"
+description = "The GoLoGo turtle-graphics language: lexer, parser, interpreter, SVG animation."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
