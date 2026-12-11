@@ -9,7 +9,10 @@ use eframe::egui::{
     self, Align, Color32, CursorIcon, Key, Layout, Modifiers, Pos2, Rect, RichText, Sense, Shape,
     Stroke, TextStyle, Vec2,
 };
-use gologo_core::canvas::{Canvas, LINE_WIDTH_SCALE, MARKER_COLOR, MARKER_POINTS, Pose, Segment};
+use gologo_core::canvas::{
+    Canvas, Drawing, DrawingShape, LINE_WIDTH_SCALE, MARKER_COLOR, MARKER_POINTS, Pose, Segment,
+    ShapeKind,
+};
 use gologo_core::color::Rgb;
 use gologo_core::svg::{self, SvgOptions};
 use gologo_core::timeline::{self, Timeline};
@@ -36,6 +39,8 @@ const LONG_ANIMATION_SECONDS: f64 = timeline::DEFAULT_MAX_SECONDS;
 const LARGE_SVG_MB: f64 = 20.0;
 /// Wide enough for "Continue", so the Pause button keeps its size when it changes its name.
 const PAUSE_BUTTON_WIDTH: f32 = 74.0;
+/// Space for Examples and the statement limit button, so they wrap together.
+const EXAMPLES_CONTROLS_WIDTH: f32 = 165.0;
 /// Round caps are drawn on strokes at least this wide (in pixels).
 const ROUND_CAP_MIN_WIDTH: f32 = 3.0;
 
@@ -169,6 +174,7 @@ pub struct GoLoGoApp {
 
     // language state, shared by both modes
     interp: Interpreter,
+    unlimited_statements: bool,
     playback: Option<Playback>,
     /// The last run that finished: **Restart** plays it again.
     last_run: Option<Run>,
@@ -333,6 +339,7 @@ impl GoLoGoApp {
             show_axes: true,
             canvas_size: Vec2::new(700.0, 650.0),
             interp: Interpreter::new(),
+            unlimited_statements: false,
             playback: None,
             last_run: None,
             code: String::new(),
@@ -394,8 +401,10 @@ impl GoLoGoApp {
         };
 
         // A script always starts from scratch.
+        let unlimited_statements = self.unlimited_statements;
         let (interp, result) = gologo_core::with_big_stack(move || {
             let mut interp = Interpreter::new();
+            interp.unlimited_statements = unlimited_statements;
             let result = interp.run_script(&program);
             (interp, result)
         });
@@ -446,6 +455,7 @@ impl GoLoGoApp {
         self.input.clear();
 
         let mut interp = std::mem::take(&mut self.interp);
+        interp.unlimited_statements = self.unlimited_statements;
         let (interp, result) = gologo_core::with_big_stack(move || {
             let result = interp.run_interactive(&program);
             (interp, result)
@@ -490,10 +500,10 @@ impl GoLoGoApp {
                     self.log(
                         LogTarget::Console,
                         format!(
-                            "Saved animation to {} ({:.1} s, {} segments)",
+                            "Saved animation to {} ({:.1} s, {} drawing elements)",
                             path.display(),
                             anim.duration(),
-                            anim.segment_count()
+                            anim.element_count()
                         ),
                         LineKind::Info,
                     );
@@ -599,6 +609,7 @@ impl GoLoGoApp {
         self.canvas.apply(op);
         match op {
             Op::Line { color, .. } => self.pen_color = *color,
+            Op::DrawShape(shape) => self.pen_color = shape.color,
             // A replay repeats the drawing only, not the console output.
             Op::Print(text) if !replay => self.log(target, text.clone(), LineKind::Info),
             _ => {}
@@ -1215,6 +1226,46 @@ impl GoLoGoApp {
         )
     }
 
+    fn paint_shape(&self, painter: &egui::Painter, center: Pos2, shape: &DrawingShape) {
+        let color = to_color32(shape.color);
+        let stroke = Stroke::new(shape.stroke_width() as f32, color);
+        let at = self.screen_pos(center, shape.x, shape.y);
+        let pixels = |units: f64| (units * self.view.scale).min(1e9) as f32;
+        match shape.kind {
+            ShapeKind::Rectangle(rect) if rect.rotation == 0.0 => {
+                let (left, bottom, right, top) = shape.bounds();
+                let bounds = Rect::from_min_max(
+                    self.screen_pos(center, left, top),
+                    self.screen_pos(center, right, bottom),
+                );
+                if rect.filled {
+                    painter.rect_filled(bounds, 0.0, color);
+                } else {
+                    painter.rect_stroke(bounds, 0.0, stroke, egui::StrokeKind::Middle);
+                }
+            }
+            ShapeKind::Rectangle(rect) => {
+                let corners = rect
+                    .corner_offsets()
+                    .into_iter()
+                    .map(|(x, y)| self.screen_pos(center, shape.x + x, shape.y + y))
+                    .collect();
+                let path = if rect.filled {
+                    Shape::convex_polygon(corners, color, Stroke::NONE)
+                } else {
+                    Shape::closed_line(corners, stroke)
+                };
+                painter.add(path);
+            }
+            ShapeKind::Circle { radius } => {
+                painter.circle_stroke(at, pixels(radius), stroke);
+            }
+            ShapeKind::Point { size } => {
+                painter.circle_filled(at, pixels(size / 2.0), color);
+            }
+        }
+    }
+
     fn paint_canvas(&self, painter: &egui::Painter, rect: Rect) {
         painter.rect_filled(rect, 0.0, Color32::WHITE);
         let center = rect.center();
@@ -1259,8 +1310,11 @@ impl GoLoGoApp {
                 painter.circle_filled(p2, width / 2.0, color);
             }
         };
-        for seg in &self.canvas.segments {
-            draw(seg, None);
+        for drawing in &self.canvas.drawings {
+            match drawing {
+                Drawing::Line(seg) => draw(seg, None),
+                Drawing::Shape(shape) => self.paint_shape(painter, center, shape),
+            }
         }
 
         // the turtle: at the end of the finished drawing, or riding the growing segment
@@ -1323,14 +1377,30 @@ impl GoLoGoApp {
             if ui.button("Save As...").clicked() {
                 self.start_dialog(&ctx, DialogKind::SaveAs);
             }
-            ui.menu_button("Examples", |ui| {
-                for (name, source) in EXAMPLES {
-                    if ui.button(*name).clicked() {
-                        self.request(&ctx, Pending::Example(source));
-                        ui.close();
-                    }
-                }
-            });
+            ui.allocate_ui_with_layout(
+                Vec2::new(EXAMPLES_CONTROLS_WIDTH, ui.spacing().interact_size.y),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    ui.menu_button("Examples", |ui| {
+                        for (name, source) in EXAMPLES {
+                            if ui.button(*name).clicked() {
+                                self.request(&ctx, Pending::Example(source));
+                                ui.close();
+                            }
+                        }
+                    });
+                    let (label, hint) = if self.unlimited_statements {
+                        (
+                            "Unlimited",
+                            "Click to restore the 5 million statement limit.",
+                        )
+                    } else {
+                        ("5M limit", "Click to allow unlimited statements per run.")
+                    };
+                    ui.toggle_value(&mut self.unlimited_statements, label)
+                        .on_hover_text(hint);
+                },
+            );
             let mark = if self.is_dirty() { " *" } else { "" };
             match &self.current_file {
                 Some(file) => {
@@ -1773,16 +1843,27 @@ mod tests {
         }
 
         fn frame(&mut self, dt: f64) {
+            self.frame_with_events(dt, 1600.0, Vec::new());
+        }
+
+        fn frame_with_events(
+            &mut self,
+            dt: f64,
+            width: f32,
+            events: Vec<egui::Event>,
+        ) -> egui::FullOutput {
             self.time += dt;
             let input = egui::RawInput {
                 time: Some(self.time),
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1600.0, 900.0))),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(width, 900.0))),
+                events,
                 ..Default::default()
             };
             let app = &mut self.app;
             let mut output = self.ctx.run_ui(input, |ui| app.show(ui));
             output.textures_delta.clear(); // (egui insists they are handled or cleared)
             self.repaint_delay = output.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+            output
         }
 
         /// Runs `source` as a script (starting its animation at the current time).
@@ -1800,6 +1881,71 @@ mod tests {
     /// Two 100-step lines at 100 steps per second: the animation takes 2 seconds, and the
     /// program prints a 7 at the very end.
     const TWO_SECONDS: &str = "speed 100\nfd 100\nrt 90\nfd 100\nprint 7\n";
+
+    #[test]
+    fn the_statement_limit_button_switches_both_modes() {
+        const SOURCE: &str = "repeat 5000000:\n  pu\nprint 7\n";
+        let mut h = Harness::new();
+        let click = |h: &mut Harness, label: &str| {
+            // Use the application's minimum width to exercise toolbar wrapping.
+            let width = 800.0;
+            let output = h.frame_with_events(0.0, width, Vec::new());
+            let pos = output
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    Shape::Text(text) if text.galley.text() == label => {
+                        Some(text.visual_bounding_rect().center())
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("button {label:?} is missing"));
+            let pointer_button = |pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            h.frame_with_events(
+                0.01,
+                width,
+                vec![egui::Event::PointerMoved(pos), pointer_button(true)],
+            );
+            h.frame_with_events(0.01, width, vec![pointer_button(false)]);
+        };
+        let hit_limit = |lines: &[LogLine]| {
+            lines
+                .iter()
+                .any(|line| line.kind == LineKind::Error && line.text.contains("statement limit"))
+        };
+        h.run(SOURCE);
+        h.frame(0.1);
+        assert!(hit_limit(&h.app.console));
+        assert_eq!(h.console_count("7"), 0);
+
+        click(&mut h, "5M limit");
+        h.run(SOURCE);
+        h.frame(0.1);
+        assert!(!hit_limit(&h.app.console));
+        assert_eq!(h.console_count("7"), 1);
+
+        h.app.mode = Mode::Interactive;
+        h.app.interactive_reset();
+        h.app.input = SOURCE.into();
+        let ctx = h.ctx.clone();
+        h.app.run_interactive(&ctx);
+        h.frame(0.1);
+        assert!(!hit_limit(&h.app.transcript));
+        assert!(h.app.transcript.iter().any(|line| line.text == "7"));
+
+        h.app.mode = Mode::Script;
+        click(&mut h, "Unlimited");
+        h.app.mode = Mode::Interactive;
+        h.app.input = SOURCE.into();
+        h.app.run_interactive(&ctx);
+        h.frame(0.1);
+        assert!(hit_limit(&h.app.transcript));
+    }
 
     #[test]
     fn an_example_is_a_new_program_not_the_file_that_was_open() {
@@ -2015,13 +2161,64 @@ mod tests {
         h.run(TWO_SECONDS);
         h.frame(0.5);
         assert!(h.app.playback.is_some());
-        assert_eq!(h.app.canvas.segments.len(), 0);
+        assert_eq!(h.app.canvas.drawings.len(), 0);
 
         h.app.finish_playback_now();
         assert!(h.app.playback.is_none());
-        assert_eq!(h.app.canvas.segments.len(), 2);
+        assert_eq!(h.app.canvas.drawings.len(), 2);
         assert_eq!(h.console_count("7"), 1);
         assert!(h.app.last_run.is_some());
+    }
+
+    #[test]
+    fn coordinate_shapes_draw_in_place_without_using_turtle_speed_or_pen_state() {
+        let mut h = Harness::new();
+        h.run(concat!(
+            "pu\ngoto(1, 2)\nrt 90\nspeed 10\ncolor \"red\"\npensize 3\n",
+            "square(3, -14, 6)\nrectangle(1, 2, 8, 4)\ncircle(-10, 4, 5)\n",
+            "filledcircle(2, 10, 3)\npoint(2, 12, 4)\n",
+            "rectangle(1, 2, 8, 4, rotate=90)\nfilledsquare(2, 0, 4, rotate=90)\n",
+            "fd 2\nwait 1\nclear\n",
+        ));
+        h.frame(0.0);
+        let canvas = &h.app.canvas;
+        let shape_bounds: Vec<_> = canvas
+            .drawings
+            .iter()
+            .map(|drawing| {
+                let Drawing::Shape(shape) = drawing else {
+                    panic!("unexpected line")
+                };
+                assert_eq!(shape.color, Rgb::new(255, 0, 0));
+                assert_eq!(shape.pen_width, 3.0);
+                shape.bounds()
+            })
+            .collect();
+        assert_eq!(
+            shape_bounds,
+            [
+                (0.0, -17.0, 6.0, -11.0),
+                (-3.0, 0.0, 5.0, 4.0),
+                (-15.0, -1.0, -5.0, 9.0),
+                (-1.0, 7.0, 5.0, 13.0),
+                (0.0, 10.0, 4.0, 14.0),
+                (-1.0, -2.0, 3.0, 6.0),
+                (0.0, -2.0, 4.0, 2.0),
+            ]
+        );
+        assert_eq!(canvas.bounds(), (-15.0, -17.0, 6.0, 14.0));
+        assert_eq!(
+            canvas.pose,
+            Pose {
+                x: 3.0,
+                y: 2.0,
+                heading: 90.0
+            }
+        );
+        assert_eq!(h.app.interp.speed, 10.0);
+        h.frame(1.0);
+        assert!(h.app.canvas.drawings.is_empty());
+        assert!(h.app.playback.is_none());
     }
 
     #[test]
@@ -2035,7 +2232,7 @@ mod tests {
         let pb = h.app.playback.as_ref().expect("still there, just paused");
         assert_eq!(pb.paused_at, Some(0.5));
         assert!((pb.in_progress.unwrap().fraction - 0.5).abs() < 1e-9);
-        assert_eq!(h.app.canvas.segments.len(), 0);
+        assert_eq!(h.app.canvas.drawings.len(), 0);
 
         // however long it stays paused, nothing moves
         h.frame(10.0);
@@ -2043,7 +2240,7 @@ mod tests {
         let pb = h.app.playback.as_ref().unwrap();
         assert_eq!(pb.paused_at, Some(0.5));
         assert!((pb.in_progress.unwrap().fraction - 0.5).abs() < 1e-9);
-        assert_eq!(h.app.canvas.segments.len(), 0);
+        assert_eq!(h.app.canvas.drawings.len(), 0);
         assert_eq!(h.console_count("7"), 0);
 
         // Continue: picks up at 0.5 s, not at 20.5 s
@@ -2054,7 +2251,7 @@ mod tests {
         assert!((ip.fraction - 0.75).abs() < 1e-9, "{}", ip.fraction);
         h.frame(2.0);
         assert!(h.app.playback.is_none(), "finished");
-        assert_eq!(h.app.canvas.segments.len(), 2);
+        assert_eq!(h.app.canvas.drawings.len(), 2);
         assert_eq!(h.console_count("7"), 1, "nothing was dropped");
         assert!((h.app.canvas.pose.y - 100.0).abs() < 1e-6);
     }
@@ -2095,14 +2292,14 @@ mod tests {
         h.frame(3.0);
         h.app.toggle_pause(&ctx);
         h.frame(0.5); // 1.0 s played: the first line is done
-        assert_eq!(h.app.canvas.segments.len(), 1);
+        assert_eq!(h.app.canvas.drawings.len(), 1);
         h.app.toggle_pause(&ctx);
         h.frame(3.0);
-        assert_eq!(h.app.canvas.segments.len(), 1, "paused again");
+        assert_eq!(h.app.canvas.drawings.len(), 1, "paused again");
         h.app.toggle_pause(&ctx);
         h.frame(1.5);
         assert!(h.app.playback.is_none());
-        assert_eq!(h.app.canvas.segments.len(), 2);
+        assert_eq!(h.app.canvas.drawings.len(), 2);
     }
 
     #[test]
@@ -2114,7 +2311,7 @@ mod tests {
         h.app.toggle_pause(&ctx);
         h.app.finish_playback_now();
         assert!(h.app.playback.is_none());
-        assert_eq!(h.app.canvas.segments.len(), 2);
+        assert_eq!(h.app.canvas.drawings.len(), 2);
         assert_eq!(h.console_count("7"), 1);
 
         h.run(TWO_SECONDS);
@@ -2123,9 +2320,9 @@ mod tests {
         h.app.restart_playback(&ctx);
         let pb = h.app.playback.as_ref().unwrap();
         assert!(pb.paused_at.is_none(), "a restart plays");
-        assert_eq!(h.app.canvas.segments.len(), 0);
+        assert_eq!(h.app.canvas.drawings.len(), 0);
         h.frame(3.0);
-        assert_eq!(h.app.canvas.segments.len(), 2);
+        assert_eq!(h.app.canvas.drawings.len(), 2);
     }
 
     #[test]
@@ -2140,7 +2337,7 @@ mod tests {
         h.run("fd 5\n");
         h.frame(0.1);
         assert!(h.app.playback.is_none());
-        assert_eq!(h.app.canvas.segments.len(), 1);
+        assert_eq!(h.app.canvas.drawings.len(), 1);
 
         // a new Interactive command first finishes the paused animation, then adds to it
         h.app.mode = Mode::Interactive;
@@ -2154,7 +2351,7 @@ mod tests {
         h.frame(0.1);
         assert!(h.app.playback.is_none());
         assert_eq!(
-            h.app.canvas.segments.len(),
+            h.app.canvas.drawings.len(),
             2,
             "the paused line was completed"
         );
@@ -2203,14 +2400,14 @@ mod tests {
         h.run(TWO_SECONDS);
         h.frame(3.0); // finished by itself
         assert!(h.app.playback.is_none());
-        assert_eq!(h.app.canvas.segments.len(), 2);
+        assert_eq!(h.app.canvas.drawings.len(), 2);
         assert_eq!(h.console_count("7"), 1);
 
         let ctx = h.ctx.clone();
         h.app.restart_playback(&ctx);
         assert!(h.app.playback.is_some());
         assert_eq!(
-            h.app.canvas.segments.len(),
+            h.app.canvas.drawings.len(),
             0,
             "starts from the empty drawing"
         );
@@ -2218,7 +2415,7 @@ mod tests {
         assert!(h.app.playback.as_ref().unwrap().in_progress.is_some());
         h.frame(3.0);
         assert!(h.app.playback.is_none());
-        assert_eq!(h.app.canvas.segments.len(), 2);
+        assert_eq!(h.app.canvas.drawings.len(), 2);
         assert_eq!(h.console_count("7"), 1, "not printed a second time");
         assert!((h.app.canvas.pose.y - 100.0).abs() < 1e-6);
     }
@@ -2230,14 +2427,14 @@ mod tests {
         h.run(TWO_SECONDS);
         h.frame(1.5);
         h.app.restart_playback(&ctx);
-        assert_eq!(h.app.canvas.segments.len(), 0);
+        assert_eq!(h.app.canvas.drawings.len(), 0);
         h.frame(1.5); // the first line is done
         h.app.toggle_pause(&ctx);
-        assert_eq!(h.app.canvas.segments.len(), 1);
+        assert_eq!(h.app.canvas.drawings.len(), 1);
 
         h.app.restart_playback(&ctx);
         h.frame(3.0);
-        assert_eq!(h.app.canvas.segments.len(), 2);
+        assert_eq!(h.app.canvas.drawings.len(), 2);
         // the turtle of the language is at the end of the program
         assert!((h.app.interp.y - 100.0).abs() < 1e-6);
         assert!((h.app.interp.x - 100.0).abs() < 1e-6);
@@ -2251,20 +2448,20 @@ mod tests {
         h.app.input = "fd 10".into();
         h.app.run_interactive(&ctx);
         h.frame(0.1);
-        assert_eq!(h.app.canvas.segments.len(), 1);
+        assert_eq!(h.app.canvas.drawings.len(), 1);
         h.app.input = "speed 100\nfd 100".into();
         h.app.run_interactive(&ctx);
         h.frame(2.0);
-        assert_eq!(h.app.canvas.segments.len(), 2);
+        assert_eq!(h.app.canvas.drawings.len(), 2);
 
         h.app.restart_playback(&ctx);
         assert_eq!(
-            h.app.canvas.segments.len(),
+            h.app.canvas.drawings.len(),
             1,
             "the first command's line stays"
         );
         h.frame(2.0);
-        assert_eq!(h.app.canvas.segments.len(), 2);
+        assert_eq!(h.app.canvas.drawings.len(), 2);
     }
 
     #[test]
@@ -2279,7 +2476,7 @@ mod tests {
         h.app.restart_playback(&ctx);
         h.frame(0.1);
         assert_eq!(
-            h.app.canvas.segments.len(),
+            h.app.canvas.drawings.len(),
             1,
             "restart plays the newest run"
         );

@@ -1,0 +1,35 @@
+# A three-color square spiral that grows outward and speeds up as it goes.
+
+ht
+pensize 18
+drawstep = 2
+drawinc = 2
+speedstep = 20
+speedinc = 10
+speed speedstep
+
+segment = 0
+last_segment = 50
+
+record "spiral.svg":
+  while segment <= last_segment:
+    color_index = mod(segment, 3)
+    if color_index == 0:
+      color "red"
+    elif color_index == 1:
+      color "blue"
+    else:
+      color "green"
+
+    # Shorten the final segment so it aligns neatly with the outer edge.
+    if segment == last_segment:
+      fd drawstep - drawinc
+    else:
+      fd drawstep
+    rt 90
+
+    segment = segment + 1
+    if mod(segment, 2) == 0:
+      drawstep = drawstep + drawinc
+      speedstep = speedstep + speedinc
+      speed speedstep

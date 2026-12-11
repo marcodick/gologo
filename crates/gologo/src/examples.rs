@@ -5,12 +5,12 @@ pub const EXAMPLES: &[(&str, &str)] = &[
         "Square",
         "speed 400
 
-proc square(size):
+proc draw_square(size):
   repeat 4:
     fd size
     rt 90
 
-square(100)
+draw_square(100)
 ",
     ),
     (

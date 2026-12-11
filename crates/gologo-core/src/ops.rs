@@ -2,6 +2,7 @@
 //! produces them; the GUI plays them back; the SVG writer turns a slice of
 //! them into an animation.
 
+use crate::canvas::DrawingShape;
 use crate::color::Rgb;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -19,6 +20,8 @@ pub enum Op {
         speed: f64,
         heading: f64,
     },
+    /// An instant shape at a coordinate, independent of the turtle's pose.
+    DrawShape(DrawingShape),
     /// The turtle moved or turned without drawing (pen up, `home`, `rt`...).
     Pose {
         x: f64,

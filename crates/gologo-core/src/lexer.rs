@@ -6,10 +6,13 @@ use crate::error::{LogoError, Result};
 #[derive(Clone, Debug, PartialEq)]
 pub enum Tok {
     Number(f64),
+    Bool(bool),
     Str(String),
     Name(String),
     // keywords
     Proc,
+    Func,
+    Return,
     Repeat,
     If,
     Elif,
@@ -48,9 +51,13 @@ impl Tok {
     pub fn describe(&self) -> String {
         match self {
             Tok::Number(n) => format!("the number {}", crate::fmt::format_number(*n)),
+            Tok::Bool(true) => "'True'".into(),
+            Tok::Bool(false) => "'False'".into(),
             Tok::Str(s) => format!("the text \"{s}\""),
             Tok::Name(n) => format!("'{n}'"),
             Tok::Proc => "'proc'".into(),
+            Tok::Func => "'func'".into(),
+            Tok::Return => "'return'".into(),
             Tok::Repeat => "'repeat'".into(),
             Tok::If => "'if'".into(),
             Tok::Elif => "'elif'".into(),
@@ -92,7 +99,11 @@ pub struct Token {
 
 fn keyword(word: &str) -> Option<Tok> {
     Some(match word {
+        "True" => Tok::Bool(true),
+        "False" => Tok::Bool(false),
         "proc" => Tok::Proc,
+        "func" => Tok::Func,
+        "return" => Tok::Return,
         "repeat" => Tok::Repeat,
         "if" => Tok::If,
         "elif" => Tok::Elif,
@@ -347,6 +358,23 @@ mod tests {
         assert_eq!(kinds("a <= b")[1], Tok::Le);
         assert_eq!(kinds("a != b")[1], Tok::Ne);
         assert_eq!(kinds("a == b")[1], Tok::EqEq);
+    }
+
+    #[test]
+    fn boolean_literals_and_operators() {
+        assert_eq!(
+            kinds("True and not False or true"),
+            vec![
+                Tok::Bool(true),
+                Tok::And,
+                Tok::Not,
+                Tok::Bool(false),
+                Tok::Or,
+                Tok::Name("true".into()),
+                Tok::Newline,
+                Tok::Eof,
+            ]
+        );
     }
 
     #[test]

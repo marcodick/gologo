@@ -34,7 +34,12 @@ fn every_example_runs_and_its_svg_is_up_to_date() {
         let name = path.file_name().unwrap().to_string_lossy().into_owned();
         let source = fs::read_to_string(&path).unwrap();
         let program = parse(&source).unwrap_or_else(|e| panic!("{name}: {e}"));
-        let result = gologo_core::with_big_stack(|| Interpreter::new().run_script(&program));
+        let result = gologo_core::with_big_stack(|| {
+            let mut interpreter = Interpreter::new();
+            // The full-resolution Mandelbrot example needs the Unlimited toolbar mode.
+            interpreter.unlimited_statements = name == "mandelbrot.glg";
+            interpreter.run_script(&program)
+        });
         assert!(result.error.is_none(), "{name}: {:?}", result.error);
 
         let options = svg::SvgOptions {

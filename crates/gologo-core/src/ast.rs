@@ -34,6 +34,7 @@ pub enum Func {
     Abs,
     /// `pow(a, b)`: a to the power b, the same as `a ^ b`.
     Pow,
+    Mod,
 }
 
 impl Func {
@@ -48,6 +49,7 @@ impl Func {
             "sqrt" => Func::Sqrt,
             "abs" => Func::Abs,
             "pow" => Func::Pow,
+            "mod" => Func::Mod,
             _ => return None,
         })
     }
@@ -63,17 +65,23 @@ impl Func {
             Func::Sqrt => "sqrt",
             Func::Abs => "abs",
             Func::Pow => "pow",
+            Func::Mod => "mod",
         }
     }
 
     pub fn arity(self) -> usize {
-        if self == Func::Pow { 2 } else { 1 }
+        if matches!(self, Func::Pow | Func::Mod) {
+            2
+        } else {
+            1
+        }
     }
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Expr {
     Num(f64),
+    Bool(bool),
     Var {
         name: String,
         line: usize,
@@ -82,9 +90,19 @@ pub enum Expr {
     Unary {
         neg: bool,
         operand: Box<Expr>,
+        line: usize,
     },
     Binary {
         op: BinOp,
+        left: Box<Expr>,
+        right: Box<Expr>,
+        line: usize,
+    },
+    Or(Box<Expr>, Box<Expr>),
+    And(Box<Expr>, Box<Expr>),
+    Not(Box<Expr>),
+    Compare {
+        op: CmpOp,
         left: Box<Expr>,
         right: Box<Expr>,
         line: usize,
@@ -94,20 +112,11 @@ pub enum Expr {
         args: Vec<Expr>,
         line: usize,
     },
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub enum Cond {
-    Or(Box<Cond>, Box<Cond>),
-    And(Box<Cond>, Box<Cond>),
-    Not(Box<Cond>),
-    Compare {
-        op: CmpOp,
-        left: Expr,
-        right: Expr,
+    UserCall {
+        name: String,
+        args: Vec<Expr>,
+        line: usize,
     },
-    /// A bare expression used as a condition: true when non-zero.
-    Truth(Expr),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -116,8 +125,27 @@ pub enum PrintArg {
     Value(Expr),
 }
 
+pub(crate) fn is_rectangle_command(name: &str) -> bool {
+    matches!(
+        name,
+        "square" | "filledsquare" | "rectangle" | "filledrectangle"
+    )
+}
+
+pub(crate) fn is_shape_command(name: &str) -> bool {
+    is_rectangle_command(name) || matches!(name, "circle" | "filledcircle" | "point")
+}
+
 #[derive(Debug, PartialEq)]
 pub struct ProcDef {
+    pub name: String,
+    pub params: Vec<String>,
+    pub body: Vec<Stmt>,
+    pub line: usize,
+}
+
+#[derive(Debug, PartialEq)]
+pub struct FuncDef {
     pub name: String,
     pub params: Vec<String>,
     pub body: Vec<Stmt>,
@@ -157,26 +185,36 @@ pub enum StmtKind {
     Color(String),
     /// `rgb(100, 234, 17)`
     Rgb(Expr, Expr, Expr),
-    Print(PrintArg),
+    Print {
+        args: Vec<PrintArg>,
+        spaced: bool,
+    },
     Assign {
         name: String,
         expr: Expr,
     },
     ProcDef(Arc<ProcDef>),
+    FuncDef(Arc<FuncDef>),
+    Return(Option<Expr>),
     Call {
         name: String,
         args: Vec<Expr>,
+    },
+    Shape {
+        name: String,
+        args: Vec<Expr>,
+        rotation: Option<Expr>,
     },
     Repeat {
         count: Expr,
         body: Vec<Stmt>,
     },
     If {
-        branches: Vec<(Cond, Vec<Stmt>)>,
+        branches: Vec<(Expr, Vec<Stmt>)>,
         else_body: Vec<Stmt>,
     },
     While {
-        cond: Cond,
+        cond: Expr,
         body: Vec<Stmt>,
     },
     Record {

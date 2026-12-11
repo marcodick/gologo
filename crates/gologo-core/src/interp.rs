@@ -13,15 +13,16 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::ast::*;
+use crate::canvas::{DrawingShape, Rectangle, ShapeKind};
 use crate::color::{self, Rgb};
 use crate::error::{LogoError, Result};
 use crate::fmt::format_number;
 use crate::ops::Op;
+use crate::sin_cos_degrees;
 use crate::timeline::DEFAULT_MAX_SECONDS;
 
-/// A program may run this many statements before it is stopped (catches
-/// infinite loops). That takes a second or two at most.
-pub const MAX_STATEMENTS: u64 = 50_000_000;
+/// The default maximum number of statements per run (catches infinite loops).
+pub const MAX_STATEMENTS: u64 = 5_000_000;
 pub const MAX_CALL_DEPTH: usize = 1000;
 /// A single run may produce at most this many ops (keeps memory bounded).
 pub const MAX_OPS: usize = 1_000_000;
@@ -39,11 +40,55 @@ pub struct RunResult {
     pub time_limit: f64,
 }
 
+/// A runtime value: either a number or a boolean (`True` / `False`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Value {
+    Num(f64),
+    Bool(bool),
+}
+
+impl Value {
+    pub fn is_truthy(self) -> bool {
+        match self {
+            Value::Num(n) => n != 0.0,
+            Value::Bool(b) => b,
+        }
+    }
+
+    pub fn format(self) -> String {
+        match self {
+            Value::Num(n) => format_number(n),
+            Value::Bool(true) => "True".into(),
+            Value::Bool(false) => "False".into(),
+        }
+    }
+
+    fn expect_num(self, what: &str, line: usize) -> Result<f64> {
+        match self {
+            Value::Num(n) => Ok(n),
+            Value::Bool(b) => Err(LogoError::new(
+                format!(
+                    "{what} needs a number, not {}",
+                    if b { "True" } else { "False" }
+                ),
+                line,
+            )),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Flow {
+    Next,
+    Return(Option<Value>),
+}
+
 pub struct Interpreter {
-    globals: HashMap<String, f64>,
+    globals: HashMap<String, Value>,
     procs: HashMap<String, Arc<ProcDef>>,
-    /// One local-variable map per active procedure call.
-    scopes: Vec<HashMap<String, f64>>,
+    funcs: HashMap<String, Arc<FuncDef>>,
+    /// One local-variable map per active procedure or function call.
+    scopes: Vec<HashMap<String, Value>>,
     pub x: f64,
     pub y: f64,
     pub heading: f64,
@@ -58,8 +103,10 @@ pub struct Interpreter {
     /// Line of the statement being (or last) executed.
     pub current_line: usize,
     statement_count: u64,
-    /// How many statements one run may execute (`MAX_STATEMENTS`; tests use less).
+    /// How many statements one run may execute. Defaults to `MAX_STATEMENTS`.
     pub statement_limit: u64,
+    /// Run without a statement limit when enabled.
+    pub unlimited_statements: bool,
     in_record: bool,
     allow_record: bool,
 }
@@ -75,6 +122,7 @@ impl Interpreter {
         Interpreter {
             globals: HashMap::new(),
             procs: HashMap::new(),
+            funcs: HashMap::new(),
             scopes: Vec::new(),
             x: 0.0,
             y: 0.0,
@@ -88,6 +136,7 @@ impl Interpreter {
             current_line: 0,
             statement_count: 0,
             statement_limit: MAX_STATEMENTS,
+            unlimited_statements: false,
             in_record: false,
             allow_record: true,
         }
@@ -119,17 +168,22 @@ impl Interpreter {
     }
 
     // ---- variables -----------------------------------------------------
-    fn get_var(&self, name: &str, line: usize) -> Result<f64> {
+    fn get_var(&self, name: &str, line: usize) -> Result<Value> {
         if let Some(v) = self.scopes.last().and_then(|s| s.get(name)) {
             return Ok(*v);
         }
         if let Some(v) = self.globals.get(name) {
             return Ok(*v);
         }
-        Err(LogoError::new(format!("undefined variable '{name}'"), line))
+        let message = match name {
+            "true" => "undefined variable 'true' (did you mean 'True'?)".into(),
+            "false" => "undefined variable 'false' (did you mean 'False'?)".into(),
+            _ => format!("undefined variable '{name}'"),
+        };
+        Err(LogoError::new(message, line))
     }
 
-    fn set_var(&mut self, name: &str, value: f64) {
+    fn set_var(&mut self, name: &str, value: Value) {
         match self.scopes.last_mut() {
             Some(scope) => scope.insert(name.to_string(), value),
             None => self.globals.insert(name.to_string(), value),
@@ -138,13 +192,16 @@ impl Interpreter {
 
     // ---- statements ----------------------------------------------------
     fn tick(&mut self, line: usize) -> Result<()> {
-        self.statement_count += 1;
-        if self.statement_count > self.statement_limit {
+        if self.unlimited_statements {
+            return Ok(());
+        }
+        if self.statement_count >= self.statement_limit {
             return Err(LogoError::new(
                 "statement limit exceeded (possible infinite loop)",
                 line,
             ));
         }
+        self.statement_count += 1;
         Ok(())
     }
 
@@ -159,14 +216,17 @@ impl Interpreter {
         Ok(())
     }
 
-    fn exec_block(&mut self, stmts: &[Stmt], out: &mut Vec<Op>) -> Result<()> {
+    fn exec_block(&mut self, stmts: &[Stmt], out: &mut Vec<Op>) -> Result<Flow> {
         for stmt in stmts {
-            self.exec_stmt(stmt, out)?;
+            let flow = self.exec_stmt(stmt, out)?;
+            if !matches!(flow, Flow::Next) {
+                return Ok(flow);
+            }
         }
-        Ok(())
+        Ok(Flow::Next)
     }
 
-    fn exec_stmt(&mut self, stmt: &Stmt, out: &mut Vec<Op>) -> Result<()> {
+    fn exec_stmt(&mut self, stmt: &Stmt, out: &mut Vec<Op>) -> Result<Flow> {
         self.current_line = stmt.line;
         self.tick(stmt.line)?;
         let line = stmt.line;
@@ -197,36 +257,38 @@ impl Interpreter {
             StmtKind::ShowTurtle => self.set_turtle_visible(true, out, line)?,
             StmtKind::Instant => self.speed = 0.0,
             StmtKind::Forward(e) => {
-                let d = self.eval(e)?;
+                let d = self.eval_num(e, "'fd'", line, out)?;
                 self.move_forward(d, out, line)?;
             }
             StmtKind::Backward(e) => {
-                let d = self.eval(e)?;
+                let d = self.eval_num(e, "'bk'", line, out)?;
                 self.move_forward(-d, out, line)?;
             }
             StmtKind::Left(e) => {
-                let a = self.eval(e)?;
+                let a = self.eval_num(e, "'lt'", line, out)?;
                 self.heading = (self.heading - a).rem_euclid(360.0);
                 self.emit_pose(out, line)?;
             }
             StmtKind::Right(e) => {
-                let a = self.eval(e)?;
+                let a = self.eval_num(e, "'rt'", line, out)?;
                 self.heading = (self.heading + a).rem_euclid(360.0);
                 self.emit_pose(out, line)?;
             }
             StmtKind::SetHeading(e) => {
-                let a = self.eval(e)?;
+                let a = self.eval_num(e, "'setheading'", line, out)?;
                 self.heading = a.rem_euclid(360.0);
                 self.emit_pose(out, line)?;
             }
             StmtKind::SetXY(ex, ey) => {
-                let nx = self.eval(ex)?;
-                let ny = self.eval(ey)?;
+                let nx = self.eval_num(ex, "'goto'", line, out)?;
+                let ny = self.eval_num(ey, "'goto'", line, out)?;
                 self.move_to(nx, ny, self.speed, out, line)?;
             }
             StmtKind::Line(ea, eb, ec, ed) => {
-                let (ax, ay) = (self.eval(ea)?, self.eval(eb)?);
-                let (bx, by) = (self.eval(ec)?, self.eval(ed)?);
+                let ax = self.eval_num(ea, "'line'", line, out)?;
+                let ay = self.eval_num(eb, "'line'", line, out)?;
+                let bx = self.eval_num(ec, "'line'", line, out)?;
+                let by = self.eval_num(ed, "'line'", line, out)?;
                 self.emit(
                     out,
                     Op::Line {
@@ -246,14 +308,14 @@ impl Interpreter {
                 self.pen_down = true;
             }
             StmtKind::Width(e) => {
-                let w = self.eval(e)?;
+                let w = self.eval_num(e, "'pensize'", line, out)?;
                 if w <= 0.0 {
                     return Err(LogoError::new("pensize must be a positive number", line));
                 }
                 self.width = w;
             }
             StmtKind::Wait(e) => {
-                let seconds = self.eval(e)?;
+                let seconds = self.eval_num(e, "'wait'", line, out)?;
                 if !(0.0..=MAX_WAIT_SECONDS).contains(&seconds) {
                     return Err(LogoError::new(
                         format!(
@@ -268,7 +330,7 @@ impl Interpreter {
                 }
             }
             StmtKind::Speed(e) => {
-                let s = self.eval(e)?;
+                let s = self.eval_num(e, "'speed'", line, out)?;
                 if s <= 0.0 {
                     return Err(LogoError::new(
                         "speed must be a positive number (use 'instant' for no animation)",
@@ -289,11 +351,13 @@ impl Interpreter {
                 })?;
             }
             StmtKind::Rgb(r, g, b) => {
-                let (r, g, b) = (self.eval(r)?, self.eval(g)?, self.eval(b)?);
+                let r = self.eval_num(r, "'rgb'", line, out)?;
+                let g = self.eval_num(g, "'rgb'", line, out)?;
+                let b = self.eval_num(b, "'rgb'", line, out)?;
                 self.color = color::from_channels(r, g, b).map_err(|m| LogoError::new(m, line))?;
             }
             StmtKind::TimeLimit(e) => {
-                let seconds = self.eval(e)?;
+                let seconds = self.eval_num(e, "'timelimit'", line, out)?;
                 if seconds <= 0.0 {
                     return Err(LogoError::new(
                         "timelimit must be a positive number of seconds (like 120)",
@@ -302,26 +366,56 @@ impl Interpreter {
                 }
                 self.time_limit = seconds;
             }
-            StmtKind::Print(arg) => {
-                let text = match arg {
-                    PrintArg::Text(s) => s.clone(),
-                    PrintArg::Value(e) => format_number(self.eval(e)?),
-                };
+            StmtKind::Print { args, spaced } => {
+                let mut text = String::new();
+                for (i, arg) in args.iter().enumerate() {
+                    if *spaced && i > 0 {
+                        text.push(' ');
+                    }
+                    match arg {
+                        PrintArg::Text(s) => text.push_str(s),
+                        PrintArg::Value(e) => text.push_str(&self.eval(e, out)?.format()),
+                    }
+                }
                 self.emit(out, Op::Print(text), line)?;
             }
             StmtKind::Assign { name, expr } => {
-                let v = self.eval(expr)?;
+                let v = self.eval(expr, out)?;
                 self.set_var(name, v);
             }
             StmtKind::ProcDef(def) => {
+                self.funcs.remove(&def.name);
                 self.procs.insert(def.name.clone(), Arc::clone(def));
             }
+            StmtKind::FuncDef(def) => {
+                self.procs.remove(&def.name);
+                self.funcs.insert(def.name.clone(), Arc::clone(def));
+            }
+            StmtKind::Return(expr) => {
+                let value = match expr {
+                    Some(e) => Some(self.eval(e, out)?),
+                    None => None,
+                };
+                return Ok(Flow::Return(value));
+            }
             StmtKind::Call { name, args } => self.exec_call(name, args, out, line)?,
+            StmtKind::Shape {
+                name,
+                args,
+                rotation,
+            } => {
+                self.draw_shape(name, args, rotation.as_ref(), out, line)?;
+            }
             StmtKind::Repeat { count, body } => {
-                let n = self.eval(count)?.round_ties_even();
+                let n = self
+                    .eval_num(count, "'repeat'", line, out)?
+                    .round_ties_even();
                 let n = if n > 0.0 { n as u64 } else { 0 };
                 for _ in 0..n {
-                    self.exec_block(body, out)?;
+                    let flow = self.exec_block(body, out)?;
+                    if !matches!(flow, Flow::Next) {
+                        return Ok(flow);
+                    }
                 }
             }
             StmtKind::If {
@@ -329,21 +423,26 @@ impl Interpreter {
                 else_body,
             } => {
                 for (cond, body) in branches {
-                    if self.eval_cond(cond)? {
+                    if self.eval(cond, out)?.is_truthy() {
                         return self.exec_block(body, out);
                     }
                 }
-                self.exec_block(else_body, out)?;
+                return self.exec_block(else_body, out);
             }
             StmtKind::While { cond, body } => {
-                while self.eval_cond(cond)? {
-                    self.exec_block(body, out)?;
+                while self.eval(cond, out)?.is_truthy() {
+                    let flow = self.exec_block(body, out)?;
+                    if !matches!(flow, Flow::Next) {
+                        return Ok(flow);
+                    }
                     self.tick(line)?;
                 }
             }
-            StmtKind::Record { filename, body } => self.exec_record(filename, body, out, line)?,
+            StmtKind::Record { filename, body } => {
+                return self.exec_record(filename, body, out, line);
+            }
         }
-        Ok(())
+        Ok(Flow::Next)
     }
 
     fn exec_record(
@@ -352,7 +451,7 @@ impl Interpreter {
         body: &[Stmt],
         out: &mut Vec<Op>,
         line: usize,
-    ) -> Result<()> {
+    ) -> Result<Flow> {
         if !self.allow_record {
             return Err(LogoError::new(
                 "'record' only works in Script mode (switch to the Script tab)",
@@ -376,8 +475,9 @@ impl Interpreter {
         self.emit(out, Op::RecordStart { filename, line }, line)?;
         let result = self.exec_block(body, out);
         self.in_record = false;
-        result?;
-        self.emit(out, Op::RecordEnd, line)
+        let flow = result?;
+        self.emit(out, Op::RecordEnd, line)?;
+        Ok(flow)
     }
 
     fn exec_call(
@@ -390,11 +490,18 @@ impl Interpreter {
         let proc = match self.procs.get(name) {
             Some(p) => Arc::clone(p),
             None => {
-                let message = match crate::parser::renamed_command(name) {
-                    Some(new_name) => {
-                        format!("'{name}' is not a command here - use '{new_name}' instead")
+                let message = if self.funcs.contains_key(name) {
+                    format!(
+                        "'{name}' is a function ('func') that returns a value - use it in an \
+                         expression, e.g. x = {name}(...)"
+                    )
+                } else {
+                    match crate::parser::renamed_command(name) {
+                        Some(new_name) => {
+                            format!("'{name}' is not a command here - use '{new_name}' instead")
+                        }
+                        None => format!("unknown procedure '{name}'"),
                     }
-                    None => format!("unknown procedure '{name}'"),
                 };
                 return Err(LogoError::new(message, line));
             }
@@ -420,12 +527,136 @@ impl Interpreter {
         }
         let mut local = HashMap::with_capacity(args.len());
         for (param, arg) in proc.params.iter().zip(args) {
-            local.insert(param.clone(), self.eval(arg)?);
+            local.insert(param.clone(), self.eval(arg, out)?);
         }
         self.scopes.push(local);
+        let saved_line = self.current_line;
         let result = self.exec_block(&proc.body, out);
         self.scopes.pop();
-        result
+        result?;
+        self.current_line = saved_line;
+        Ok(())
+    }
+
+    fn eval_user_call(
+        &mut self,
+        name: &str,
+        args: &[Expr],
+        out: &mut Vec<Op>,
+        line: usize,
+    ) -> Result<Value> {
+        let func = match self.funcs.get(name) {
+            Some(f) => Arc::clone(f),
+            None => {
+                let message = if self.procs.contains_key(name) {
+                    format!(
+                        "'{name}' is a procedure ('proc') and does not return a value \
+                         (define it with 'func' to return a value)"
+                    )
+                } else {
+                    format!("unknown function '{name}'")
+                };
+                return Err(LogoError::new(message, line));
+            }
+        };
+        if func.params.len() != args.len() {
+            return Err(LogoError::new(
+                format!(
+                    "function '{}' expects {} argument(s), got {}",
+                    name,
+                    func.params.len(),
+                    args.len()
+                ),
+                line,
+            ));
+        }
+        if self.scopes.len() >= MAX_CALL_DEPTH {
+            return Err(LogoError::new(
+                format!(
+                    "maximum call depth exceeded calling '{name}' (possible infinite recursion)"
+                ),
+                line,
+            ));
+        }
+        let mut local = HashMap::with_capacity(args.len());
+        for (param, arg) in func.params.iter().zip(args) {
+            local.insert(param.clone(), self.eval(arg, out)?);
+        }
+        self.scopes.push(local);
+        let saved_line = self.current_line;
+        let result = self.exec_block(&func.body, out);
+        self.scopes.pop();
+        let flow = result?;
+        self.current_line = saved_line;
+        match flow {
+            Flow::Return(Some(value)) => Ok(value),
+            Flow::Return(None) | Flow::Next => Err(LogoError::new(
+                format!("function '{name}' finished without returning a value"),
+                line,
+            )),
+        }
+    }
+
+    fn draw_shape(
+        &mut self,
+        name: &str,
+        args: &[Expr],
+        rotation: Option<&Expr>,
+        out: &mut Vec<Op>,
+        line: usize,
+    ) -> Result<()> {
+        let count = if name.ends_with("rectangle") { 4 } else { 3 };
+        if args.len() != count {
+            return Err(LogoError::new(
+                format!("'{name}' expects {count} arguments, got {}", args.len()),
+                line,
+            ));
+        }
+        let shape_name = format!("'{name}'");
+        let x = self.eval_num(&args[0], &shape_name, line, out)?;
+        let y = self.eval_num(&args[1], &shape_name, line, out)?;
+        let size = self.eval_num(&args[2], &shape_name, line, out)?;
+        let height = if count == 4 {
+            self.eval_num(&args[3], &shape_name, line, out)?
+        } else {
+            size
+        };
+        if size <= 0.0 || height <= 0.0 {
+            return Err(LogoError::new(
+                format!("'{name}' needs positive dimensions"),
+                line,
+            ));
+        }
+        let kind = match name {
+            name if is_rectangle_command(name) => {
+                let rotation = match rotation {
+                    Some(expr) => self.eval_num(expr, &shape_name, line, out)? % 360.0,
+                    None => 0.0,
+                };
+                ShapeKind::Rectangle(Rectangle {
+                    width: size,
+                    height,
+                    rotation,
+                    filled: name.starts_with("filled"),
+                })
+            }
+            "circle" => ShapeKind::Circle { radius: size },
+            "filledcircle" => ShapeKind::Point { size: size * 2.0 },
+            "point" => ShapeKind::Point { size },
+            _ => unreachable!("draw_shape is only called for shape commands"),
+        };
+        let shape = DrawingShape {
+            x,
+            y,
+            color: self.color,
+            pen_width: self.width,
+            kind,
+        };
+        let (left, bottom, right, top) = shape.bounds();
+        if !(right - left).is_finite() || !(top - bottom).is_finite() {
+            return Err(LogoError::new(format!("'{name}' extends too far"), line));
+        }
+        self.emit(out, Op::DrawShape(shape), line)
     }
 
     // ---- turtle movement ----------------------------------------------
@@ -503,33 +734,19 @@ impl Interpreter {
     }
 
     // ---- expressions ---------------------------------------------------
-    fn eval_cond(&self, cond: &Cond) -> Result<bool> {
-        Ok(match cond {
-            Cond::Or(l, r) => self.eval_cond(l)? || self.eval_cond(r)?,
-            Cond::And(l, r) => self.eval_cond(l)? && self.eval_cond(r)?,
-            Cond::Not(c) => !self.eval_cond(c)?,
-            Cond::Compare { op, left, right } => {
-                let (a, b) = (self.eval(left)?, self.eval(right)?);
-                match op {
-                    CmpOp::Lt => a < b,
-                    CmpOp::Gt => a > b,
-                    CmpOp::Le => a <= b,
-                    CmpOp::Ge => a >= b,
-                    CmpOp::Eq => a == b,
-                    CmpOp::Ne => a != b,
-                }
-            }
-            Cond::Truth(e) => self.eval(e)? != 0.0,
-        })
+    fn eval_num(&mut self, expr: &Expr, what: &str, line: usize, out: &mut Vec<Op>) -> Result<f64> {
+        self.eval(expr, out)?.expect_num(what, line)
     }
 
-    pub(crate) fn eval(&self, expr: &Expr) -> Result<f64> {
+    pub(crate) fn eval(&mut self, expr: &Expr, out: &mut Vec<Op>) -> Result<Value> {
         match expr {
-            Expr::Num(n) => Ok(*n),
+            Expr::Num(n) => Ok(Value::Num(*n)),
+            Expr::Bool(b) => Ok(Value::Bool(*b)),
             Expr::Var { name, line } => self.get_var(name, *line),
-            Expr::Unary { neg, operand } => {
-                let v = self.eval(operand)?;
-                Ok(if *neg { -v } else { v })
+            Expr::Unary { neg, operand, line } => {
+                let op_name = if *neg { "'-'" } else { "'+'" };
+                let v = self.eval_num(operand, op_name, *line, out)?;
+                Ok(Value::Num(if *neg { -v } else { v }))
             }
             Expr::Binary {
                 op,
@@ -537,8 +754,15 @@ impl Interpreter {
                 right,
                 line,
             } => {
-                let a = self.eval(left)?;
-                let b = self.eval(right)?;
+                let op_name = match op {
+                    BinOp::Add => "'+'",
+                    BinOp::Sub => "'-'",
+                    BinOp::Mul => "'*'",
+                    BinOp::Div => "'/'",
+                    BinOp::Pow => "'^'",
+                };
+                let a = self.eval_num(left, op_name, *line, out)?;
+                let b = self.eval_num(right, op_name, *line, out)?;
                 let result = match op {
                     BinOp::Add => a + b,
                     BinOp::Sub => a - b,
@@ -567,13 +791,71 @@ impl Interpreter {
                 if !result.is_finite() {
                     return Err(LogoError::new("the number is too large", *line));
                 }
-                Ok(result)
+                Ok(Value::Num(result))
             }
-            Expr::Call { func, args, line } => self.eval_call(*func, args, *line),
+            Expr::Or(l, r) => {
+                let left = self.eval(l, out)?.is_truthy();
+                Ok(Value::Bool(left || self.eval(r, out)?.is_truthy()))
+            }
+            Expr::And(l, r) => {
+                let left = self.eval(l, out)?.is_truthy();
+                Ok(Value::Bool(left && self.eval(r, out)?.is_truthy()))
+            }
+            Expr::Not(inner) => Ok(Value::Bool(!self.eval(inner, out)?.is_truthy())),
+            Expr::Compare {
+                op,
+                left,
+                right,
+                line,
+            } => {
+                let a = self.eval(left, out)?;
+                let b = self.eval(right, out)?;
+                let result = match op {
+                    CmpOp::Eq => match (a, b) {
+                        (Value::Num(x), Value::Num(y)) => x == y,
+                        (Value::Bool(x), Value::Bool(y)) => x == y,
+                        _ => false,
+                    },
+                    CmpOp::Ne => match (a, b) {
+                        (Value::Num(x), Value::Num(y)) => x != y,
+                        (Value::Bool(x), Value::Bool(y)) => x != y,
+                        _ => true,
+                    },
+                    CmpOp::Lt | CmpOp::Gt | CmpOp::Le | CmpOp::Ge => {
+                        let op_name = match op {
+                            CmpOp::Lt => "'<'",
+                            CmpOp::Gt => "'>'",
+                            CmpOp::Le => "'<='",
+                            CmpOp::Ge => "'>='",
+                            _ => unreachable!(),
+                        };
+                        let x = a.expect_num(op_name, *line)?;
+                        let y = b.expect_num(op_name, *line)?;
+                        match op {
+                            CmpOp::Lt => x < y,
+                            CmpOp::Gt => x > y,
+                            CmpOp::Le => x <= y,
+                            CmpOp::Ge => x >= y,
+                            _ => unreachable!(),
+                        }
+                    }
+                };
+                Ok(Value::Bool(result))
+            }
+            Expr::Call { func, args, line } => {
+                self.eval_call(*func, args, out, *line).map(Value::Num)
+            }
+            Expr::UserCall { name, args, line } => self.eval_user_call(name, args, out, *line),
         }
     }
 
-    fn eval_call(&self, func: Func, args: &[Expr], line: usize) -> Result<f64> {
+    fn eval_call(
+        &mut self,
+        func: Func,
+        args: &[Expr],
+        out: &mut Vec<Op>,
+        line: usize,
+    ) -> Result<f64> {
         if args.len() != func.arity() {
             return Err(LogoError::new(
                 format!(
@@ -585,9 +867,10 @@ impl Interpreter {
                 line,
             ));
         }
+        let fn_name = format!("'{}'", func.name());
         let mut vals = [0.0; 2];
         for (slot, arg) in vals.iter_mut().zip(args) {
-            *slot = self.eval(arg)?;
+            *slot = self.eval_num(arg, &fn_name, line, out)?;
         }
         let x = vals[0];
         let out_of_range = |hint: &str| {
@@ -644,23 +927,31 @@ impl Interpreter {
                 }
                 p
             }
+            Func::Mod => {
+                let k = vals[1];
+                if x.fract() != 0.0 || k.fract() != 0.0 {
+                    return Err(LogoError::new("mod needs two integers", line));
+                }
+                if k <= 0.0 {
+                    return Err(LogoError::new("mod needs a positive divisor", line));
+                }
+                let remainder = x % k;
+                if remainder < 0.0 {
+                    let wrapped = k + remainder;
+                    // For a large divisor, rounding can lose part or all of the remainder.
+                    if wrapped - k != remainder {
+                        return Err(LogoError::new(
+                            "the mod result cannot be represented exactly",
+                            line,
+                        ));
+                    }
+                    wrapped
+                } else {
+                    remainder.abs()
+                }
+            }
         })
     }
-}
-
-/// Sine and cosine of an angle in degrees. Multiples of 90 degrees give exact answers, so
-/// `print cos(90)` shows 0 (not 6.12323e-17) and a square closes up exactly.
-fn sin_cos_degrees(degrees: f64) -> (f64, f64) {
-    let r = degrees.rem_euclid(360.0);
-    if r % 90.0 == 0.0 {
-        return match r as u32 {
-            0 => (0.0, 1.0),
-            90 => (1.0, 0.0),
-            180 => (0.0, -1.0),
-            _ => (-1.0, 0.0),
-        };
-    }
-    degrees.to_radians().sin_cos()
 }
 
 /// `"name"` -> `"name.svg"`; `"name.svg"` stays; any other extension -> `None`.
@@ -714,6 +1005,113 @@ mod tests {
                 }
             })
             .collect()
+    }
+
+    #[test]
+    fn print_commands_join_strings_and_expression_results() {
+        let r = run(concat!(
+            "print(\"I am \",20+5,\" years old.\")\n",
+            "printsep(3,4,5+2)\n",
+            "printsep(\"#\", \"\", pow(2, 3))\n",
+            "print(pow(2, 3), \"!\")\n",
+            "print(\"hi\")\n",
+            "print \"hi\"\n",
+            "print (2 + pow(2, 3)) * 4\n",
+            "print()\n",
+        ));
+        assert!(r.error.is_none(), "{:?}", r.error);
+        assert_eq!(
+            prints(&r),
+            [
+                "I am 25 years old.",
+                "3 4 7",
+                "#  8",
+                "8!",
+                "hi",
+                "hi",
+                "40",
+                ""
+            ]
+        );
+        for source in ["print(,2)", "print(1,)", "printsep(1 2)"] {
+            assert!(parse(source).is_err(), "{source}");
+        }
+    }
+
+    #[test]
+    fn a_shape_call_reports_invalid_dimensions_or_arity() {
+        for (source, message) in [
+            ("square(0, 0)", "expects 3 arguments"),
+            ("rectangle(0, 0, 1)", "expects 4 arguments"),
+            ("filledcircle(0, 0)", "expects 3 arguments"),
+        ] {
+            let error = parse(source).unwrap_err();
+            assert_eq!(error.line, 1, "{source}");
+            assert!(error.message.contains(message), "{source}: {error}");
+        }
+        for (source, message) in [
+            ("rectangle(0, 0, 1, 0)", "positive dimensions"),
+            ("circle(0, 0, -1)", "positive dimensions"),
+            ("filledcircle(0, 0, 0)", "positive dimensions"),
+            ("point(0, 0, 0)", "positive dimensions"),
+            ("circle(0, 0, 10^308)", "extends too far"),
+            ("filledcircle(0, 0, 10^308)", "extends too far"),
+        ] {
+            let r = run(source);
+            assert!(r.ops.is_empty(), "{source}");
+            let error = r.error.unwrap();
+            assert_eq!(error.line, 1, "{source}");
+            assert!(error.message.contains(message), "{source}: {error}");
+        }
+    }
+
+    #[test]
+    fn rectangles_accept_clockwise_rotation() {
+        let r = run(concat!(
+            "angle = 15\n",
+            "square(4, -3, 10, rotate=angle * 2)\n",
+            "filledsquare(0, 0, 10, rotate=-30)\n",
+            "rectangle(10, -5, 6, 4, rotate=450)\n",
+            "filledrectangle(0, 0, 6, 4, rotate=-90)\n",
+            "filledsquare(0, 0, 10)\n",
+            "filledrectangle(0, 0, 6, 4)\n",
+        ));
+        assert!(r.error.is_none(), "{:?}", r.error);
+        let rectangles: Vec<_> = r
+            .ops
+            .iter()
+            .filter_map(|op| match op {
+                Op::DrawShape(shape) => Some(shape),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(rectangles.len(), 6);
+        for (shape, (angle, filled)) in rectangles.iter().zip([
+            (30.0, false),
+            (-30.0, true),
+            (90.0, false),
+            (-90.0, true),
+            (0.0, true),
+            (0.0, true),
+        ]) {
+            let ShapeKind::Rectangle(rect) = shape.kind else {
+                panic!("expected rectangle")
+            };
+            assert_eq!((rect.rotation, rect.filled), (angle, filled));
+        }
+
+        let square = rectangles[0];
+        let ShapeKind::Rectangle(rect) = square.kind else {
+            unreachable!()
+        };
+        let (x, y) = rect.corner_offsets()[1]; // Top-right corner moves down and right.
+        let half_extent = 5.0 * (3.0_f64.sqrt() + 1.0) / 2.0;
+        assert!(approx(x, half_extent));
+        assert!(approx(y, 5.0 * (3.0_f64.sqrt() - 1.0) / 2.0));
+        let (left, bottom, right, top) = square.bounds();
+        assert!(approx(left, 4.0 - half_extent) && approx(right, 4.0 + half_extent));
+        assert!(approx(bottom, -3.0 - half_extent) && approx(top, -3.0 + half_extent));
+        assert_eq!(rectangles[2].bounds(), (8.0, -8.0, 12.0, -2.0));
     }
 
     #[test]
@@ -819,15 +1217,51 @@ mod tests {
     }
 
     #[test]
+    fn mod_returns_the_nonnegative_integer_remainder() {
+        let r = run(concat!(
+            "k = 5\n",
+            "print mod(12 + 5, k)\n",
+            "print mod(-3, k)\n",
+            "print mod(-10, k)\n",
+            "print mod(0, k)\n",
+            "print mod(2 ^ 70, 3)\n",
+            "if mod(-1, 2 ^ 53) == 2 ^ 53 - 1:\n",
+            "  print \"exact\"\n",
+        ));
+        assert!(r.error.is_none(), "{:?}", r.error);
+        assert_eq!(prints(&r), ["2", "2", "0", "0", "1", "exact"]);
+    }
+
+    #[test]
+    fn mod_rejects_invalid_arguments_and_inexact_results() {
+        for (source, message) in [
+            ("mod(7, 0)", "positive divisor"),
+            ("mod(7, -3)", "positive divisor"),
+            ("mod(1.5, 3)", "two integers"),
+            ("mod(7, 2.5)", "two integers"),
+            ("mod(7)", "takes 2 argument"),
+            ("mod(-1, 2 ^ 54)", "cannot be represented exactly"),
+        ] {
+            let error = run(&format!("print {source}")).error.unwrap();
+            assert_eq!(error.line, 1);
+            assert!(error.message.contains(message), "{source}: {error}");
+        }
+    }
+
+    #[test]
     fn only_the_documented_math_functions_exist() {
         for name in [
-            "sqrt", "abs", "pow", "sin", "cos", "tan", "asin", "acos", "atan",
+            "sqrt", "abs", "pow", "mod", "sin", "cos", "tan", "asin", "acos", "atan",
         ] {
-            let args = if name == "pow" { "1, 1" } else { "0.5" };
+            let args = if matches!(name, "pow" | "mod") {
+                "1, 1"
+            } else {
+                "0.5"
+            };
             assert!(parse(&format!("x = {name}({args})")).is_ok(), "{name}");
         }
-        for gone in ["atan2", "cbrt", "log"] {
-            let e = parse(&format!("x = {gone}(1, 1)")).unwrap_err();
+        for gone in ["atan2", "cbrt", "log", "sinn"] {
+            let e = run(&format!("x = {gone}(1, 1)")).error.unwrap();
             assert!(
                 e.message.contains("unknown function"),
                 "{gone}: {}",
@@ -961,9 +1395,10 @@ mod tests {
     }
 
     #[test]
-    fn the_statement_limit_is_fifty_million() {
-        assert_eq!(MAX_STATEMENTS, 50_000_000);
-        assert_eq!(Interpreter::new().statement_limit, 50_000_000);
+    fn the_statement_limit_is_five_million_by_default() {
+        let interpreter = Interpreter::new();
+        assert_eq!(interpreter.statement_limit, 5_000_000);
+        assert!(!interpreter.unlimited_statements);
     }
 
     #[test]
@@ -996,7 +1431,7 @@ mod tests {
     #[test]
     fn colors() {
         let program =
-            parse("color \"red\"\nfd 1\nrgb(100, 234, 17)\nfd 1\ncolor \"light blue\"\nfd 1\n")
+            parse("color \"red\"\nfd 1\nrgb(100, 234, 17)\nfd 1\ncolor(\"light blue\")\nfd 1\n")
                 .unwrap();
         let r = Interpreter::new().run_script(&program);
         let colors: Vec<Rgb> = r
@@ -1314,5 +1749,253 @@ mod tests {
                 (100.0, 0.0, 0.0, 0.0),
             ]
         );
+    }
+
+    #[test]
+    fn user_functions_return_numbers_and_support_recursion_and_scoping() {
+        let src = concat!(
+            "scale = 10\n",
+            "func pi_approx():\n  return 3.14\n",
+            "func sq(x):\n  scale = x * x\n  return scale\n",
+            "func hypot(a, b):\n  return sqrt(sq(a) + sq(b))\n",
+            "func fact(n):\n  if n <= 1:\n    return 1\n  return n * fact(n - 1)\n",
+            "print pi_approx()\n",
+            "print sq(5)\n",
+            "print scale\n",
+            "print hypot(3, 4)\n",
+            "print fact(6)\n",
+            "fd sq(4)\n",
+        );
+        let r = run(src);
+        assert!(r.error.is_none(), "{:?}", r.error);
+        assert_eq!(prints(&r), vec!["3.14", "25", "10", "5", "720"]);
+        assert_eq!(lines(&r).len(), 1);
+        assert!(approx(lines(&r)[0].3, 16.0));
+    }
+
+    #[test]
+    fn user_functions_allow_drawing_printing_and_proc_calls() {
+        let src = concat!(
+            "proc step(d):\n  fd d\n",
+            "func draw_and_double(d):\n  print d\n  step(d)\n  return d * 2\n",
+            "fd draw_and_double(10)\n",
+        );
+        let r = run(src);
+        assert!(r.error.is_none(), "{:?}", r.error);
+        assert_eq!(prints(&r), vec!["10"]);
+        let l = lines(&r);
+        assert_eq!(l.len(), 2);
+        assert!(approx(l[0].3, 10.0));
+        assert!(approx(l[1].1, 10.0) && approx(l[1].3, 30.0));
+    }
+
+    #[test]
+    fn return_exits_nested_loops_procs_and_record_blocks_cleanly() {
+        // early return from loops inside func
+        let r = run(concat!(
+            "func first_over(limit):\n",
+            "  i = 0\n",
+            "  while i < 100:\n",
+            "    if i * i > limit:\n",
+            "      return i\n",
+            "    i = i + 1\n",
+            "  return -1\n",
+            "print first_over(20)\n",
+        ));
+        assert!(r.error.is_none(), "{:?}", r.error);
+        assert_eq!(prints(&r), vec!["5"]);
+
+        // bare return exits proc early (including inside repeat/if) without stopping caller
+        let r = run(concat!(
+            "proc walk(n):\n",
+            "  i = 0\n",
+            "  repeat n:\n",
+            "    if i == 2:\n",
+            "      return\n",
+            "    fd 10\n",
+            "    i = i + 1\n",
+            "walk(5)\n",
+            "print \"done\"\n",
+        ));
+        assert!(r.error.is_none(), "{:?}", r.error);
+        assert_eq!(lines(&r).len(), 2);
+        assert_eq!(prints(&r), vec!["done"]);
+
+        // early return from inside a record block still closes RecordEnd
+        let r = run(concat!(
+            "proc draw():\n",
+            "  record \"early.svg\":\n",
+            "    fd 10\n",
+            "    return\n",
+            "    fd 20\n",
+            "draw()\n",
+        ));
+        assert!(r.error.is_none(), "{:?}", r.error);
+        assert_eq!(lines(&r).len(), 1);
+        assert!(r.ops.contains(&Op::RecordEnd));
+    }
+
+    #[test]
+    fn user_function_errors_and_proc_func_separation() {
+        // missing return
+        let e = run("func bad(x):\n  y = x + 1\nprint bad(3)\n")
+            .error
+            .unwrap();
+        assert!(e.message.contains("without returning a value"), "{e}");
+        assert_eq!(e.line, 3);
+
+        // wrong arity
+        let e = run("func sq(x):\n  return x * x\nprint sq(1, 2)\n")
+            .error
+            .unwrap();
+        assert!(e.message.contains("expects 1 argument(s), got 2"), "{e}");
+
+        // infinite recursion hits call depth limit
+        let e = run("func spin(x):\n  return spin(x)\nprint spin(1)\n")
+            .error
+            .unwrap();
+        assert!(e.message.contains("call depth"), "{e}");
+
+        // calling a func as a standalone statement gives a helpful error
+        let e = run("func sq(x):\n  return x * x\nsq(4)\n").error.unwrap();
+        assert!(e.message.contains("returns a value"), "{e}");
+
+        // calling a proc inside an expression gives a helpful error
+        let e = run("proc go(d):\n  fd d\nx = go(4)\n").error.unwrap();
+        assert!(e.message.contains("does not return a value"), "{e}");
+
+        // redefining a proc as a func (or vice versa) replaces the old definition
+        let r = run(concat!(
+            "proc f(x):\n  fd x\n",
+            "func f(x):\n  return x + 1\n",
+            "print f(5)\n",
+        ));
+        assert!(r.error.is_none(), "{:?}", r.error);
+        assert_eq!(prints(&r), vec!["6"]);
+    }
+
+    #[test]
+    fn user_functions_persist_in_interactive_mode() {
+        let mut i = Interpreter::new();
+        assert!(
+            i.run_interactive(&parse("func sq(x):\n  return x * x\n").unwrap())
+                .error
+                .is_none()
+        );
+        let r = i.run_interactive(&parse("print sq(7)\n").unwrap());
+        assert!(r.error.is_none(), "{:?}", r.error);
+        assert_eq!(prints(&r), vec!["49"]);
+    }
+
+    #[test]
+    fn boolean_expressions_variables_and_printing() {
+        let r = run(concat!(
+            "a = True\n",
+            "b = False\n",
+            "print a\n",
+            "print b\n",
+            "print not a\n",
+            "print not b\n",
+            "print a and b\n",
+            "print a or b\n",
+            "print (a or b) and not b\n",
+            "print (1 < 2 or 3 > 5) and not (4 == 5)\n",
+            "print a == True\n",
+            "print a != b\n",
+            "print True == 1\n",
+            "print False == 0\n",
+            "print True != 1\n",
+            "print(\"flag=\", a, \", ok=\", 3 > 1)\n",
+            "printsep(True, False, not False)\n",
+        ));
+        assert!(r.error.is_none(), "{:?}", r.error);
+        assert_eq!(
+            prints(&r),
+            vec![
+                "True",
+                "False",
+                "False",
+                "True",
+                "False",
+                "True",
+                "True",
+                "True",
+                "True",
+                "True",
+                "False",
+                "False",
+                "True",
+                "flag=True, ok=True",
+                "True False True",
+            ]
+        );
+    }
+
+    #[test]
+    fn boolean_operators_short_circuit() {
+        let r = run(concat!(
+            "func boom():\n",
+            "  print \"evaluated\"\n",
+            "  return 1 / 0\n",
+            "print False and boom()\n",
+            "print True or boom()\n",
+            "if False and (1 / 0 == 0):\n",
+            "  print \"nope\"\n",
+            "if True or (1 / 0 == 0):\n",
+            "  print \"ok\"\n",
+        ));
+        assert!(r.error.is_none(), "{:?}", r.error);
+        assert_eq!(prints(&r), vec!["False", "True", "ok"]);
+    }
+
+    #[test]
+    fn booleans_work_with_procs_funcs_and_while_true() {
+        let r = run(concat!(
+            "func is_even(n):\n",
+            "  return mod(n, 2) == 0\n",
+            "proc draw_if(should_draw, dist):\n",
+            "  if should_draw:\n",
+            "    fd dist\n",
+            "func first_even_over(start):\n",
+            "  n = start\n",
+            "  while True:\n",
+            "    if is_even(n):\n",
+            "      return n\n",
+            "    n = n + 1\n",
+            "print is_even(4)\n",
+            "print is_even(5)\n",
+            "draw_if(is_even(4), 25)\n",
+            "draw_if(is_even(5), 100)\n",
+            "print first_even_over(7)\n",
+        ));
+        assert!(r.error.is_none(), "{:?}", r.error);
+        assert_eq!(prints(&r), vec!["True", "False", "8"]);
+        assert_eq!(lines(&r).len(), 1);
+        assert!(approx(lines(&r)[0].3, 25.0));
+    }
+
+    #[test]
+    fn booleans_are_rejected_where_numbers_are_required() {
+        for source in [
+            "fd True\n",
+            "x = True + 1\n",
+            "x = -True\n",
+            "x = True < False\n",
+            "x = 3 <= True\n",
+            "x = sqrt(True)\n",
+            "repeat True:\n  fd 1\n",
+            "rgb(True, 0, 0)\n",
+            "square(0, 0, False)\n",
+        ] {
+            let e = run(source).error.unwrap();
+            assert!(e.message.contains("needs a number"), "{source}: {e}");
+            assert_eq!(e.line, 1, "{source}: {e}");
+        }
+
+        // helpful hint for lowercase true / false
+        let e = run("x = true\n").error.unwrap();
+        assert!(e.message.contains("did you mean 'True'"), "{e}");
+        let e = run("x = false\n").error.unwrap();
+        assert!(e.message.contains("did you mean 'False'"), "{e}");
     }
 }

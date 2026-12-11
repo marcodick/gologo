@@ -32,10 +32,17 @@ pub fn renamed_command(name: &str) -> Option<&'static str> {
     })
 }
 
-/// Whether `name` is one of the built-in commands (`fd`, `color`, `line`...).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BlockContext {
+    TopLevel,
+    Proc,
+    Func,
+}
+
+/// Whether `name` is one of the built-in commands (`fd`, `color`, `line`, `square`...).
 ///
 /// `parse_command` is the one list of commands; asking it about `name` with nothing after the
-/// name tells us whether it knows the word (a command that needs a number then fails, which
+/// name tells us whether it knows the word (a command that needs arguments then fails, which
 /// is still "known").
 fn is_command(name: &str) -> bool {
     let mut probe = Parser {
@@ -45,6 +52,7 @@ fn is_command(name: &str) -> bool {
         }],
         pos: 0,
         depth: 0,
+        context: BlockContext::TopLevel,
     };
     !matches!(probe.parse_command(name), Ok(None))
 }
@@ -55,6 +63,7 @@ pub fn parse(source: &str) -> Result<Program> {
         tokens,
         pos: 0,
         depth: 0,
+        context: BlockContext::TopLevel,
     }
     .parse_program()
 }
@@ -63,6 +72,7 @@ struct Parser {
     tokens: Vec<Token>,
     pos: usize,
     depth: usize,
+    context: BlockContext,
 }
 
 impl Parser {
@@ -190,6 +200,8 @@ impl Parser {
         let tok = self.peek().clone();
         match tok.tok {
             Tok::Proc => self.parse_proc_def(),
+            Tok::Func => self.parse_func_def(),
+            Tok::Return => self.parse_return(),
             Tok::Repeat => self.parse_repeat(),
             Tok::If => self.parse_if(),
             Tok::While => self.parse_while(),
@@ -225,12 +237,13 @@ impl Parser {
             _ => unreachable!("parse_statement only dispatches Name tokens here"),
         };
 
-        if let Some(kind) = self.parse_command(&name)? {
-            self.end_of_statement()?;
-            return Ok(Stmt { line, kind });
-        }
-
         if self.check(&Tok::Assign) {
+            if is_command(&name) {
+                return Err(LogoError::new(
+                    format!("'{name}' is a command, so it can't be used as a variable name"),
+                    line,
+                ));
+            }
             self.advance();
             let expr = self.parse_expr()?;
             self.end_of_statement()?;
@@ -238,6 +251,11 @@ impl Parser {
                 line,
                 kind: StmtKind::Assign { name, expr },
             });
+        }
+
+        if let Some(kind) = self.parse_command(&name)? {
+            self.end_of_statement()?;
+            return Ok(Stmt { line, kind });
         }
 
         if self.check(&Tok::LParen) {
@@ -308,29 +326,90 @@ impl Parser {
                 let r = a.pop().unwrap();
                 Rgb(r, g, b)
             }
-            "print" => {
-                if let Tok::Str(s) = &self.peek().tok {
-                    let s = s.clone();
-                    self.advance();
-                    Print(PrintArg::Text(s))
-                } else {
-                    Print(PrintArg::Value(self.parse_expr()?))
-                }
-            }
+            "print" | "printsep" => self.parse_print(name == "printsep")?,
+            _ if is_shape_command(name) => self.parse_shape_command(name)?,
             _ => return Ok(None),
         };
         Ok(Some(kind))
     }
 
+    fn parse_print(&mut self, spaced: bool) -> Result<StmtKind> {
+        let args = if spaced {
+            self.expect(
+                Tok::LParen,
+                "'(' - 'printsep' needs at least two values in parentheses, e.g. printsep(3, 4)",
+            )?;
+            let mut args = Vec::new();
+            if !self.check(&Tok::RParen) {
+                args.push(self.parse_print_arg()?);
+                while self.eat(&Tok::Comma) {
+                    args.push(self.parse_print_arg()?);
+                }
+            }
+            let close = self.expect(Tok::RParen, "')'")?;
+            if args.len() < 2 {
+                return Err(LogoError::new(
+                    "'printsep' needs at least two arguments, e.g. printsep(3, 4) \
+                     (use 'print' for one value)",
+                    close.line,
+                ));
+            }
+            args
+        } else if self.print_has_arg_list() {
+            self.expect(Tok::LParen, "'('")?;
+            let mut args = Vec::new();
+            if !self.check(&Tok::RParen) {
+                args.push(self.parse_print_arg()?);
+                while self.eat(&Tok::Comma) {
+                    args.push(self.parse_print_arg()?);
+                }
+            }
+            self.expect(Tok::RParen, "')'")?;
+            args
+        } else {
+            vec![self.parse_print_arg()?]
+        };
+        Ok(StmtKind::Print { args, spaced })
+    }
+
+    fn parse_print_arg(&mut self) -> Result<PrintArg> {
+        if let Tok::Str(text) = &self.peek().tok {
+            let text = text.clone();
+            self.advance();
+            Ok(PrintArg::Text(text))
+        } else {
+            Ok(PrintArg::Value(self.parse_expr()?))
+        }
+    }
+
+    /// A single numeric argument is parsed as an expression so `print (2 + 3) * 4` still works.
+    fn print_has_arg_list(&self) -> bool {
+        if !self.check(&Tok::LParen) {
+            return false;
+        }
+        let tokens = &self.tokens[self.pos + 1..];
+        if matches!(
+            tokens.first().map(|t| &t.tok),
+            Some(Tok::Str(_) | Tok::RParen)
+        ) {
+            return true;
+        }
+        let mut depth = 0;
+        for token in tokens {
+            match token.tok {
+                Tok::Comma if depth == 0 => return true,
+                Tok::RParen if depth == 0 => break,
+                Tok::LParen => depth += 1,
+                Tok::RParen => depth -= 1,
+                Tok::Newline | Tok::Eof => break,
+                _ => {}
+            }
+        }
+        false
+    }
+
     /// The single expression after a one-argument command like `fd`.
     fn parse_command_arg(&mut self, name: &str) -> Result<Expr> {
-        if self.check(&Tok::Assign) {
-            let line = self.peek().line;
-            return Err(LogoError::new(
-                format!("'{name}' is a command, so it can't be used as a variable name"),
-                line,
-            ));
-        }
         if self.check(&Tok::Newline) || self.at_end() {
             let line = self.peek().line;
             let example = match name {
@@ -349,18 +428,27 @@ impl Parser {
         self.parse_expr()
     }
 
-    /// `color "name"`.
+    /// `color "name"` or `color("name")`.
     fn parse_color_name(&mut self) -> Result<String> {
+        let parens = self.eat(&Tok::LParen);
         let t = self.peek().clone();
-        if let Tok::Str(name) = t.tok {
-            self.advance();
-            return Ok(name);
+        let name = match t.tok {
+            Tok::Str(name) => {
+                self.advance();
+                name
+            }
+            _ => {
+                return Err(LogoError::new(
+                    "color needs a name in quotes, e.g. color \"red\" \
+                     (for red, green and blue numbers, use rgb(100, 234, 17))",
+                    t.line,
+                ));
+            }
+        };
+        if parens {
+            self.expect(Tok::RParen, "')'")?;
         }
-        Err(LogoError::new(
-            "color needs a name in quotes, e.g. color \"red\" \
-             (for red, green and blue numbers, use rgb(100, 234, 17))",
-            t.line,
-        ))
+        Ok(name)
     }
 
     /// `'(' expr (',' expr){count-1} ')'`
@@ -392,14 +480,80 @@ impl Parser {
         Ok(args)
     }
 
-    fn parse_proc_def(&mut self) -> Result<Stmt> {
-        let line = self.advance().line; // 'proc'
-        let (name, name_line) = self.expect_name("a procedure name after 'proc'")?;
-        // A procedure with such a name could never be called: the command (or function) wins.
+    fn parse_shape_command(&mut self, name: &str) -> Result<StmtKind> {
+        let expected = if name.ends_with("rectangle") { 4 } else { 3 };
+        let open = self.expect(
+            Tok::LParen,
+            "'(' - commands with several values need parentheses, e.g. square(0, 0, 10)",
+        )?;
+        let args = self.parse_positional_args()?;
+        let rotation = if self.eat(&Tok::Comma) {
+            let (option, line) = self.expect_name("an option name")?;
+            if option != "rotate" || !is_rectangle_command(name) {
+                return Err(LogoError::new(
+                    format!("'{name}' has no '{option}' option"),
+                    line,
+                ));
+            }
+            self.expect(Tok::Assign, "'='")?;
+            Some(self.parse_expr()?)
+        } else {
+            None
+        };
+        self.expect(Tok::RParen, "')'")?;
+        if args.len() != expected {
+            return Err(LogoError::new(
+                format!("'{name}' expects {expected} arguments, got {}", args.len()),
+                open.line,
+            ));
+        }
+        Ok(StmtKind::Shape {
+            name: name.to_string(),
+            args,
+            rotation,
+        })
+    }
+
+    // Stop before a comma followed by a named option (used by shape commands with `rotate=`).
+    fn parse_positional_args(&mut self) -> Result<Vec<Expr>> {
+        let mut args = Vec::new();
+        if !self.check(&Tok::RParen) {
+            args.push(self.parse_expr()?);
+            while self.check(&Tok::Comma) {
+                if matches!(
+                    self.tokens.get(self.pos + 1..self.pos + 3),
+                    Some([
+                        Token {
+                            tok: Tok::Name(_),
+                            ..
+                        },
+                        Token {
+                            tok: Tok::Assign,
+                            ..
+                        }
+                    ])
+                ) {
+                    break;
+                }
+                self.advance();
+                args.push(self.parse_expr()?);
+            }
+        }
+        Ok(args)
+    }
+
+    fn parse_callable_header(
+        &mut self,
+        keyword: &str,
+        what: &str,
+    ) -> Result<(String, Vec<String>)> {
+        let (name, name_line) = self.expect_name(&format!("a {what} name after '{keyword}'"))?;
+        // A procedure or function with such a name could never be called: the command (or math
+        // function) wins.
         if is_command(&name) {
             return Err(LogoError::new(
                 format!(
-                    "'{name}' is already a command, so it can't be the name of a procedure - \
+                    "'{name}' is already a command, so it can't be the name of a {what} - \
                      choose another name"
                 ),
                 name_line,
@@ -409,7 +563,7 @@ impl Parser {
             return Err(LogoError::new(
                 format!(
                     "'{name}' is already a math function, so it can't be the name of a \
-                     procedure - choose another name"
+                     {what} - choose another name"
                 ),
                 name_line,
             ));
@@ -424,7 +578,21 @@ impl Parser {
         }
         self.expect(Tok::RParen, "')'")?;
         self.expect(Tok::Colon, "':'")?;
-        let body = self.parse_block()?;
+        Ok((name, params))
+    }
+
+    fn parse_body_in_context(&mut self, context: BlockContext) -> Result<Vec<Stmt>> {
+        let prev = self.context;
+        self.context = context;
+        let body = self.parse_block();
+        self.context = prev;
+        body
+    }
+
+    fn parse_proc_def(&mut self) -> Result<Stmt> {
+        let line = self.advance().line; // 'proc'
+        let (name, params) = self.parse_callable_header("proc", "procedure")?;
+        let body = self.parse_body_in_context(BlockContext::Proc)?;
         Ok(Stmt {
             line,
             kind: StmtKind::ProcDef(Arc::new(ProcDef {
@@ -433,6 +601,57 @@ impl Parser {
                 body,
                 line,
             })),
+        })
+    }
+
+    fn parse_func_def(&mut self) -> Result<Stmt> {
+        let line = self.advance().line; // 'func'
+        let (name, params) = self.parse_callable_header("func", "function")?;
+        let body = self.parse_body_in_context(BlockContext::Func)?;
+        Ok(Stmt {
+            line,
+            kind: StmtKind::FuncDef(Arc::new(FuncDef {
+                name,
+                params,
+                body,
+                line,
+            })),
+        })
+    }
+
+    fn parse_return(&mut self) -> Result<Stmt> {
+        let line = self.advance().line; // 'return'
+        let value = match self.context {
+            BlockContext::TopLevel => {
+                return Err(LogoError::new(
+                    "'return' can only be used inside a 'func' or 'proc'",
+                    line,
+                ));
+            }
+            BlockContext::Proc => {
+                if !self.check(&Tok::Newline) && !self.at_end() {
+                    return Err(LogoError::new(
+                        "a 'proc' cannot return a value - use bare 'return' to exit early, or \
+                         define it with 'func' to return a value",
+                        line,
+                    ));
+                }
+                None
+            }
+            BlockContext::Func => {
+                if self.check(&Tok::Newline) || self.at_end() {
+                    return Err(LogoError::new(
+                        "'return' inside a 'func' needs a value, e.g. return x * x",
+                        line,
+                    ));
+                }
+                Some(self.parse_expr()?)
+            }
+        };
+        self.end_of_statement()?;
+        Ok(Stmt {
+            line,
+            kind: StmtKind::Return(value),
         })
     }
 
@@ -449,14 +668,14 @@ impl Parser {
 
     fn parse_if(&mut self) -> Result<Stmt> {
         let line = self.advance().line;
-        let cond = self.parse_condition()?;
+        let cond = self.parse_expr()?;
         self.expect(Tok::Colon, "':'")?;
         let body = self.parse_block()?;
         let mut branches = vec![(cond, body)];
         let mut else_body = Vec::new();
         while self.check(&Tok::Elif) {
             self.advance();
-            let c = self.parse_condition()?;
+            let c = self.parse_expr()?;
             self.expect(Tok::Colon, "':'")?;
             let b = self.parse_block()?;
             branches.push((c, b));
@@ -477,7 +696,7 @@ impl Parser {
 
     fn parse_while(&mut self) -> Result<Stmt> {
         let line = self.advance().line;
-        let cond = self.parse_condition()?;
+        let cond = self.parse_expr()?;
         self.expect(Tok::Colon, "':'")?;
         let body = self.parse_block()?;
         Ok(Stmt {
@@ -513,54 +732,7 @@ impl Parser {
         })
     }
 
-    // ---- conditions ----------------------------------------------------
-    fn parse_condition(&mut self) -> Result<Cond> {
-        self.parse_or()
-    }
-
-    fn parse_or(&mut self) -> Result<Cond> {
-        let mut left = self.parse_and()?;
-        while self.eat(&Tok::Or) {
-            let right = self.parse_and()?;
-            left = Cond::Or(Box::new(left), Box::new(right));
-        }
-        Ok(left)
-    }
-
-    fn parse_and(&mut self) -> Result<Cond> {
-        let mut left = self.parse_not()?;
-        while self.eat(&Tok::And) {
-            let right = self.parse_not()?;
-            left = Cond::And(Box::new(left), Box::new(right));
-        }
-        Ok(left)
-    }
-
-    fn parse_not(&mut self) -> Result<Cond> {
-        if self.eat(&Tok::Not) {
-            let inner = self.guarded(|p| p.parse_not())?;
-            return Ok(Cond::Not(Box::new(inner)));
-        }
-        self.parse_comparison()
-    }
-
-    fn parse_comparison(&mut self) -> Result<Cond> {
-        let left = self.parse_expr()?;
-        let op = match self.peek().tok {
-            Tok::Lt => CmpOp::Lt,
-            Tok::Gt => CmpOp::Gt,
-            Tok::Le => CmpOp::Le,
-            Tok::Ge => CmpOp::Ge,
-            Tok::EqEq => CmpOp::Eq,
-            Tok::Ne => CmpOp::Ne,
-            _ => return Ok(Cond::Truth(left)),
-        };
-        self.advance();
-        let right = self.parse_expr()?;
-        Ok(Cond::Compare { op, left, right })
-    }
-
-    // ---- arithmetic ----------------------------------------------------
+    // ---- expressions ---------------------------------------------------
     fn chain_check(&self, count: usize) -> Result<()> {
         if count > MAX_CHAIN {
             return Err(LogoError::new(
@@ -572,6 +744,63 @@ impl Parser {
     }
 
     pub(crate) fn parse_expr(&mut self) -> Result<Expr> {
+        self.parse_or()
+    }
+
+    fn parse_or(&mut self) -> Result<Expr> {
+        let mut left = self.parse_and()?;
+        let mut count = 0;
+        while self.eat(&Tok::Or) {
+            count += 1;
+            self.chain_check(count)?;
+            let right = self.parse_and()?;
+            left = Expr::Or(Box::new(left), Box::new(right));
+        }
+        Ok(left)
+    }
+
+    fn parse_and(&mut self) -> Result<Expr> {
+        let mut left = self.parse_not()?;
+        let mut count = 0;
+        while self.eat(&Tok::And) {
+            count += 1;
+            self.chain_check(count)?;
+            let right = self.parse_not()?;
+            left = Expr::And(Box::new(left), Box::new(right));
+        }
+        Ok(left)
+    }
+
+    fn parse_not(&mut self) -> Result<Expr> {
+        if self.eat(&Tok::Not) {
+            let inner = self.guarded(|p| p.parse_not())?;
+            return Ok(Expr::Not(Box::new(inner)));
+        }
+        self.parse_comparison()
+    }
+
+    fn parse_comparison(&mut self) -> Result<Expr> {
+        let left = self.parse_add()?;
+        let op = match self.peek().tok {
+            Tok::Lt => CmpOp::Lt,
+            Tok::Gt => CmpOp::Gt,
+            Tok::Le => CmpOp::Le,
+            Tok::Ge => CmpOp::Ge,
+            Tok::EqEq => CmpOp::Eq,
+            Tok::Ne => CmpOp::Ne,
+            _ => return Ok(left),
+        };
+        let line = self.advance().line;
+        let right = self.parse_add()?;
+        Ok(Expr::Compare {
+            op,
+            left: Box::new(left),
+            right: Box::new(right),
+            line,
+        })
+    }
+
+    fn parse_add(&mut self) -> Result<Expr> {
         let mut left = self.parse_term()?;
         let mut count = 0;
         loop {
@@ -638,11 +867,12 @@ impl Parser {
             Tok::Plus => false,
             _ => return self.parse_atom(),
         };
-        self.advance();
+        let line = self.advance().line;
         let operand = self.guarded(|p| p.parse_unary())?;
         Ok(Expr::Unary {
             neg,
             operand: Box::new(operand),
+            line,
         })
     }
 
@@ -653,6 +883,10 @@ impl Parser {
                 self.advance();
                 Ok(Expr::Num(n))
             }
+            Tok::Bool(b) => {
+                self.advance();
+                Ok(Expr::Bool(b))
+            }
             Tok::LParen => {
                 self.advance();
                 let e = self.guarded(|p| p.parse_expr())?;
@@ -662,18 +896,25 @@ impl Parser {
             Tok::Name(name) => {
                 self.advance();
                 if self.check(&Tok::LParen) {
-                    let args = self.parse_call_args()?;
-                    return match Func::from_name(&name) {
-                        Some(func) => Ok(Expr::Call {
+                    let args = self.guarded(|p| p.parse_call_args())?;
+                    if let Some(func) = Func::from_name(&name) {
+                        return Ok(Expr::Call {
                             func,
                             args,
                             line: tok.line,
-                        }),
-                        None => Err(LogoError::new(
-                            format!("unknown function '{name}'"),
+                        });
+                    }
+                    if is_command(&name) {
+                        return Err(LogoError::new(
+                            format!("'{name}' is a command and does not return a value"),
                             tok.line,
-                        )),
-                    };
+                        ));
+                    }
+                    return Ok(Expr::UserCall {
+                        name,
+                        args,
+                        line: tok.line,
+                    });
                 }
                 Ok(Expr::Var {
                     name,
@@ -682,7 +923,7 @@ impl Parser {
             }
             other => Err(LogoError::new(
                 format!(
-                    "expected a number or variable but found {}",
+                    "expected a value (number, True/False, or variable) but found {}",
                     other.describe()
                 ),
                 tok.line,
@@ -722,6 +963,21 @@ mod tests {
     }
 
     #[test]
+    fn rotate_only_works_as_the_final_option_of_square_and_rectangle_commands() {
+        for source in [
+            "circle(0, 0, 10, rotate=30)",
+            "point(0, 0, 10, rotate=30)",
+            "square(0, 0, 10, turn=30)",
+            "filledsquare(0, 0, 10, rotate=30, rotate=40)",
+            "filledrectangle(0, 0, 10, rotate=30, 20)",
+            "square(0, 0, 10, rotate=)",
+        ] {
+            assert!(parse(source).is_err(), "{source}");
+        }
+        assert!(parse("rotate = 10\nsquare(0, 0, rotate, rotate=rotate)").is_ok());
+    }
+
+    #[test]
     fn other_names_are_not_commands_but_point_to_the_right_one() {
         for (typed, right_name) in [
             ("forward 10", "fd"),
@@ -752,6 +1008,11 @@ mod tests {
     #[test]
     fn color_takes_a_name_and_rgb_takes_three_numbers() {
         assert_eq!(stmts("color \"red\""), vec![StmtKind::Color("red".into())]);
+        assert_eq!(stmts("color(\"red\")"), vec![StmtKind::Color("red".into())]);
+        assert_eq!(
+            stmts("color (\"light blue\")"),
+            vec![StmtKind::Color("light blue".into())]
+        );
         match &stmts("rgb(100, 234, 17)")[0] {
             StmtKind::Rgb(Expr::Num(r), Expr::Num(g), Expr::Num(b)) => {
                 assert_eq!((*r, *g, *b), (100.0, 234.0, 17.0));
@@ -768,7 +1029,14 @@ mod tests {
     #[test]
     fn color_and_rgb_mistakes_get_helpful_messages() {
         // `color` wants a quoted name; numbers (the old way) and bare words point to rgb()
-        for bad in ["color 100 234 17", "color red", "color"] {
+        for bad in [
+            "color 100 234 17",
+            "color(100, 234, 17)",
+            "color red",
+            "color(red)",
+            "color()",
+            "color",
+        ] {
             let e = parse(bad).unwrap_err();
             assert!(e.message.contains("name in quotes"), "{bad}: {}", e.message);
             assert!(
@@ -777,6 +1045,9 @@ mod tests {
                 e.message
             );
         }
+        assert!(parse("color(\"red\", \"blue\")").is_err());
+        assert!(parse("color(\"red\"").is_err());
+        assert!(parse("color \"red\")").is_err());
         // rgb needs exactly three values, in parentheses
         assert!(parse("rgb(1, 2)").is_err());
         assert!(parse("rgb(1, 2, 3, 4)").is_err());
@@ -786,6 +1057,25 @@ mod tests {
                 .message
                 .contains("parentheses")
         );
+    }
+
+    #[test]
+    fn printsep_requires_at_least_two_arguments() {
+        assert!(matches!(
+            &stmts("printsep(1, 2)")[0],
+            StmtKind::Print { args, spaced: true } if args.len() == 2
+        ));
+        assert!(matches!(
+            &stmts("printsep(\"a\", 2, 3)")[0],
+            StmtKind::Print { args, spaced: true } if args.len() == 3
+        ));
+        for bad in ["printsep()", "printsep(1)", "printsep(\"hi\")"] {
+            let e = parse(bad).unwrap_err();
+            assert!(e.message.contains("at least two"), "{bad}: {}", e.message);
+        }
+        for bad in ["printsep 1", "printsep \"hi\"", "printsep"] {
+            assert!(parse(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]
@@ -884,7 +1174,7 @@ mod tests {
     }
 
     #[test]
-    fn procedures_cannot_take_the_name_of_a_command_or_function() {
+    fn procedures_and_functions_cannot_take_the_name_of_a_command_or_math_function() {
         for name in [
             "fd",
             "bk",
@@ -908,30 +1198,92 @@ mod tests {
             "color",
             "rgb",
             "print",
+            "printsep",
+            "square",
+            "filledsquare",
+            "rectangle",
+            "filledrectangle",
+            "circle",
+            "filledcircle",
+            "point",
         ] {
-            let e = parse(&format!("proc {name}(n):\n  fd n\n")).unwrap_err();
+            for def in [
+                format!("proc {name}(n):\n  fd n\n"),
+                format!("func {name}(n):\n  return n\n"),
+            ] {
+                let e = parse(&def).unwrap_err();
+                assert!(
+                    e.message.contains("already a command"),
+                    "{def}: {}",
+                    e.message
+                );
+                assert_eq!(e.line, 1);
+            }
+            let e = parse(&format!("{name} = 1\n")).unwrap_err();
             assert!(
-                e.message.contains("already a command"),
+                e.message.contains("can't be used as a variable"),
                 "{name}: {}",
                 e.message
             );
-            assert_eq!(e.line, 1);
         }
         for name in [
-            "sin", "cos", "tan", "asin", "acos", "atan", "sqrt", "abs", "pow",
+            "sin", "cos", "tan", "asin", "acos", "atan", "sqrt", "abs", "pow", "mod",
         ] {
-            let e = parse(&format!("proc {name}(n):\n  fd n\n")).unwrap_err();
-            assert!(
-                e.message.contains("already a math function"),
-                "{name}: {}",
-                e.message
-            );
+            for def in [
+                format!("proc {name}(n):\n  fd n\n"),
+                format!("func {name}(n):\n  return n\n"),
+            ] {
+                let e = parse(&def).unwrap_err();
+                assert!(
+                    e.message.contains("already a math function"),
+                    "{def}: {}",
+                    e.message
+                );
+            }
         }
         // ordinary names, and the old names of renamed commands, are fine
-        assert!(parse("proc square(n):\n  fd n\n").is_ok());
+        assert!(parse("proc draw_square(n):\n  fd n\n").is_ok());
+        assert!(parse("func sq(n):\n  return n * n\n").is_ok());
         assert!(parse("proc forward(n):\n  fd n\n").is_ok());
-        assert!(!is_command("square") && !is_command("forward") && !is_command("sqrt"));
+        assert!(parse("func forward(n):\n  return n\n").is_ok());
+        assert!(is_command("square") && is_command("circle") && is_command("point"));
+        assert!(!is_command("forward") && !is_command("sqrt"));
         assert!(is_command("fd") && is_command("color") && is_command("pu"));
+    }
+
+    #[test]
+    fn func_and_return_parsing() {
+        let k = stmts("func sq(x):\n  return x * x\ny = sq(4)\n");
+        match &k[0] {
+            StmtKind::FuncDef(f) => {
+                assert_eq!(f.name, "sq");
+                assert_eq!(f.params, vec!["x"]);
+                assert!(matches!(f.body[0].kind, StmtKind::Return(Some(_))));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        assert!(matches!(
+            &k[1],
+            StmtKind::Assign {
+                expr: Expr::UserCall { name, args, .. },
+                ..
+            } if name == "sq" && args.len() == 1
+        ));
+
+        // bare return inside proc is allowed
+        assert!(parse("proc stop(n):\n  if n < 0:\n    return\n  fd n\n").is_ok());
+        // return outside proc/func is rejected
+        assert!(parse("return\n").is_err());
+        assert!(parse("return 1\n").is_err());
+        // return with value inside proc is rejected
+        assert!(parse("proc p(x):\n  return x\n").is_err());
+        // bare return inside func is rejected
+        assert!(parse("func f(x):\n  return\n").is_err());
+        // nested proc inside func and func inside proc track their own return rules
+        assert!(parse("func f(x):\n  proc p():\n    return\n  return x\n").is_ok());
+        assert!(parse("func f(x):\n  proc p():\n    return 1\n  return x\n").is_err());
+        assert!(parse("proc p(x):\n  func f(y):\n    return y\n  return\n").is_ok());
+        assert!(parse("proc p(x):\n  func f(y):\n    return\n  return\n").is_err());
     }
 
     #[test]
@@ -942,8 +1294,10 @@ mod tests {
         assert!(e.message.contains("can't be used as a variable"));
         let e = parse("foo").unwrap_err();
         assert!(e.message.contains("unknown command 'foo'"));
-        let e = parse("x = sinn(3)").unwrap_err();
-        assert!(e.message.contains("unknown function"));
+        let e = parse("x = fd(3)").unwrap_err();
+        assert!(e.message.contains("does not return a value"));
+        let e = parse("x = square(0, 0, 10)").unwrap_err();
+        assert!(e.message.contains("does not return a value"));
         let e = parse("repeat 3:\nfd 1").unwrap_err();
         assert!(e.message.contains("indented block"));
         let e = parse("else:\n  fd 1").unwrap_err();
@@ -962,9 +1316,56 @@ mod tests {
                 .message
                 .contains("nested too deeply")
         );
+        let src = format!("x = {}1{}", "f(".repeat(5000), ")".repeat(5000));
+        assert!(
+            parse(&src)
+                .unwrap_err()
+                .message
+                .contains("nested too deeply")
+        );
         let src = format!("x = {}1", "-".repeat(5000));
         assert!(parse(&src).is_err());
         let src = format!("x = 1{}", " + 1".repeat(5000));
         assert!(parse(&src).unwrap_err().message.contains("too long"));
+        let src = format!("x = True{}", " and True".repeat(5000));
+        assert!(parse(&src).unwrap_err().message.contains("too long"));
+        let src = format!("x = True{}", " or False".repeat(5000));
+        assert!(parse(&src).unwrap_err().message.contains("too long"));
+        let src = format!("x = {}True", "not ".repeat(5000));
+        assert!(
+            parse(&src)
+                .unwrap_err()
+                .message
+                .contains("nested too deeply")
+        );
+    }
+
+    #[test]
+    fn boolean_expressions_and_precedence() {
+        // `and` binds tighter than `or`, `not` binds tighter than `and`
+        match &stmts("x = True or False and not False")[0] {
+            StmtKind::Assign {
+                expr: Expr::Or(left, right),
+                ..
+            } => {
+                assert_eq!(**left, Expr::Bool(true));
+                assert!(matches!(
+                    **right,
+                    Expr::And(ref a, ref b)
+                        if **a == Expr::Bool(false) && matches!(**b, Expr::Not(_))
+                ));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+
+        // Parenthesized boolean expressions work in conditions, assignments, and print
+        assert!(parse("if (a < 1 or b < 2) and not done:\n  fd 1\n").is_ok());
+        assert!(parse("ok = (1 < 2) == True\nprint (not ok) or True\n").is_ok());
+
+        // True / False are keywords, not variable or procedure names
+        assert!(parse("True = 1\n").is_err());
+        assert!(parse("False = 0\n").is_err());
+        assert!(parse("proc True():\n  fd 1\n").is_err());
+        assert!(parse("func False():\n  return 0\n").is_err());
     }
 }

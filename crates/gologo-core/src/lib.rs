@@ -18,9 +18,20 @@ pub mod svg;
 pub mod timeline;
 
 pub use error::LogoError;
-pub use interp::{Interpreter, RunResult};
+pub use interp::{Interpreter, RunResult, Value};
 pub use ops::Op;
 pub use parser::parse;
+
+/// Sine and cosine in degrees, with exact results for multiples of 90°.
+pub(crate) fn sin_cos_degrees(degrees: f64) -> (f64, f64) {
+    match degrees % 360.0 {
+        0.0 => (0.0, 1.0),
+        90.0 | -270.0 => (1.0, 0.0),
+        180.0 | -180.0 => (0.0, -1.0),
+        270.0 | -90.0 => (-1.0, 0.0),
+        _ => degrees.to_radians().sin_cos(),
+    }
+}
 
 /// Runs `f` on a thread with a large stack, so deeply recursive programs (or
 /// absurdly nested expressions) produce an error instead of crashing.

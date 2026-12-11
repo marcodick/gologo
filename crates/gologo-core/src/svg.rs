@@ -13,7 +13,8 @@
 use std::fmt::Write as _;
 
 use crate::canvas::{
-    Canvas, LINE_WIDTH_SCALE, MARKER_COLOR, MARKER_POINTS, MARKER_RADIUS, Pose, Segment,
+    Canvas, Drawing, DrawingShape, LINE_WIDTH_SCALE, MARKER_COLOR, MARKER_POINTS, MARKER_RADIUS,
+    Pose, Segment, ShapeKind,
 };
 use crate::color::Rgb;
 use crate::ops::Op;
@@ -99,8 +100,8 @@ pub fn precompute_recording(ops: &[Op], rec: &Recording, opts: &SvgOptions) -> A
 // ---- pass 1: precompute ------------------------------------------------------
 
 #[derive(Clone, Debug)]
-struct AnimSegment {
-    seg: Segment,
+struct AnimDrawing {
+    drawing: Drawing,
     /// When it starts to appear (seconds).
     appear: f64,
     /// How long it takes to grow from its start point to its end (0 = pops in).
@@ -109,13 +110,37 @@ struct AnimSegment {
     vanish: Option<f64>,
 }
 
-impl AnimSegment {
+impl AnimDrawing {
     fn visible_at_some_time(&self) -> bool {
         self.vanish.is_none_or(|v| v > self.appear + 1e-9)
     }
 
     fn is_static(&self) -> bool {
         self.appear <= EPS && self.grow == 0.0 && self.vanish.is_none()
+    }
+
+    fn write_visibility(&self, s: &mut String) {
+        match self.vanish {
+            None => {
+                s.push('>');
+                if self.appear > EPS {
+                    let _ = write!(
+                        s,
+                        "<set attributeName=\"visibility\" to=\"hidden\" begin=\"0s\" dur=\"{}\"/>",
+                        secs(self.appear)
+                    );
+                }
+            }
+            Some(vanish) => {
+                s.push_str(" visibility=\"hidden\">");
+                let _ = write!(
+                    s,
+                    "<set attributeName=\"visibility\" to=\"visible\" begin=\"{}\" dur=\"{}\"/>",
+                    secs(self.appear),
+                    secs(vanish - self.appear)
+                );
+            }
+        }
     }
 }
 
@@ -155,7 +180,7 @@ const EPS: f64 = 0.0005;
 
 #[derive(Clone, Debug)]
 pub struct Animation {
-    segments: Vec<AnimSegment>,
+    drawings: Vec<AnimDrawing>,
     events: Vec<MarkerEvent>,
     initial_pose: Pose,
     initial_visible: bool,
@@ -183,7 +208,15 @@ impl Animation {
 
     /// Number of segments in the picture (including ones cleared later).
     pub fn segment_count(&self) -> usize {
-        self.segments.len()
+        self.drawings
+            .iter()
+            .filter(|a| matches!(a.drawing, Drawing::Line(_)))
+            .count()
+    }
+
+    /// Number of lines and shapes in the picture, including ones cleared later.
+    pub fn element_count(&self) -> usize {
+        self.drawings.len()
     }
 
     fn px(&self, x: f64) -> f64 {
@@ -204,17 +237,17 @@ pub fn precompute(prefix: &Canvas, block: &[Op], opts: &SvgOptions) -> Animation
     let instant_step = if uses_wait { 0.0 } else { opts.instant_step };
     let tl = timeline::build(block, instant_step, opts.max_seconds);
 
-    let mut segments: Vec<AnimSegment> = prefix
-        .segments
+    let mut drawings: Vec<AnimDrawing> = prefix
+        .drawings
         .iter()
-        .map(|s| AnimSegment {
-            seg: *s,
+        .map(|drawing| AnimDrawing {
+            drawing: *drawing,
             appear: 0.0,
             grow: 0.0,
             vanish: None,
         })
         .collect();
-    let mut live_from = 0; // segments[live_from..] have not been cleared yet
+    let mut live_from = 0; // drawings[live_from..] have not been cleared yet
     let mut events = Vec::new();
 
     // Points the picture must contain: (x, y, padding in output pixels).
@@ -241,15 +274,15 @@ pub fn precompute(prefix: &Canvas, block: &[Op], opts: &SvgOptions) -> Animation
                 heading: h,
             } => {
                 let grow = if *speed > 0.0 { tl.duration[i] } else { 0.0 };
-                segments.push(AnimSegment {
-                    seg: Segment {
+                drawings.push(AnimDrawing {
+                    drawing: Drawing::Line(Segment {
                         x1: *x1,
                         y1: *y1,
                         x2: *x2,
                         y2: *y2,
                         color: *color,
                         width: *width,
-                    },
+                    }),
                     appear: t,
                     grow,
                     vanish: None,
@@ -276,6 +309,12 @@ pub fn precompute(prefix: &Canvas, block: &[Op], opts: &SvgOptions) -> Animation
                     points.push((pos.0, pos.1, MARKER_RADIUS));
                 }
             }
+            Op::DrawShape(shape) => drawings.push(AnimDrawing {
+                drawing: Drawing::Shape(*shape),
+                appear: t,
+                grow: 0.0,
+                vanish: None,
+            }),
             Op::Pose { x, y, heading: h } => {
                 if pos != (*x, *y) {
                     events.push(MarkerEvent::Jump { t, to: (*x, *y) });
@@ -290,10 +329,10 @@ pub fn precompute(prefix: &Canvas, block: &[Op], opts: &SvgOptions) -> Animation
                 }
             }
             Op::Clear => {
-                for s in &mut segments[live_from..] {
+                for s in &mut drawings[live_from..] {
                     s.vanish = Some(t);
                 }
-                live_from = segments.len();
+                live_from = drawings.len();
             }
             Op::TurtleVisible(v) => {
                 if *v != visible {
@@ -308,16 +347,22 @@ pub fn precompute(prefix: &Canvas, block: &[Op], opts: &SvgOptions) -> Animation
         }
     }
 
-    // Every non-white segment that is ever visible (white ones are invisible on the
-    // white background, so they don't need room - but they are still drawn, since
-    // white can be used to paint over things).
-    for s in segments
-        .iter()
-        .filter(|s| s.visible_at_some_time() && s.seg.color != Rgb::WHITE)
-    {
-        let pad = s.seg.width * LINE_WIDTH_SCALE / 2.0;
-        points.push((s.seg.x1, s.seg.y1, pad));
-        points.push((s.seg.x2, s.seg.y2, pad));
+    // White elements are drawn but do not add to the bounds.
+    for a in drawings.iter().filter(|a| a.visible_at_some_time()) {
+        match a.drawing {
+            Drawing::Line(s) if s.color != Rgb::WHITE => {
+                let pad = s.width * LINE_WIDTH_SCALE / 2.0;
+                points.push((s.x1, s.y1, pad));
+                points.push((s.x2, s.y2, pad));
+            }
+            Drawing::Shape(shape) if shape.color != Rgb::WHITE => {
+                let (left, bottom, right, top) = shape.bounds();
+                let pad = shape.stroke_width() / 2.0;
+                points.push((left, bottom, pad));
+                points.push((right, top, pad));
+            }
+            _ => {}
+        }
     }
 
     // Scale: the larger world span of everything becomes `max_dimension` pixels.
@@ -358,7 +403,7 @@ pub fn precompute(prefix: &Canvas, block: &[Op], opts: &SvgOptions) -> Animation
     };
 
     Animation {
-        segments,
+        drawings,
         events,
         initial_pose: prefix.pose,
         initial_visible: prefix.turtle_visible,
@@ -409,7 +454,7 @@ impl Animation {
     pub fn to_svg(&self) -> String {
         let v = self.view;
         let mut s =
-            String::with_capacity(256 + self.segments.len() * 160 + self.events.len() * 120);
+            String::with_capacity(256 + self.drawings.len() * 160 + self.events.len() * 120);
         let _ = writeln!(
             s,
             "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"{} {} {} {}\" width=\"{}\" height=\"{}\">",
@@ -430,14 +475,14 @@ impl Animation {
             num(v.height)
         );
         s.push_str("<g fill=\"none\" stroke-linecap=\"round\" stroke-linejoin=\"round\">\n");
-        self.write_segments(&mut s);
+        self.write_drawings(&mut s);
         s.push_str("</g>\n");
         self.write_marker(&mut s);
         s.push_str("</svg>\n");
         s
     }
 
-    fn write_segments(&self, s: &mut String) {
+    fn write_drawings(&self, s: &mut String) {
         // Consecutive segments that are simply "there from the start" and share a
         // style are merged into one <path>, which keeps big static drawings small.
         let mut pending: Option<(Rgb, f64, String)> = None;
@@ -453,11 +498,18 @@ impl Animation {
             }
         };
 
-        for a in &self.segments {
+        for a in &self.drawings {
             if !a.visible_at_some_time() {
                 continue;
             }
-            let g = &a.seg;
+            let g = match &a.drawing {
+                Drawing::Line(seg) => seg,
+                Drawing::Shape(shape) => {
+                    flush(s, &mut pending);
+                    self.write_shape(s, a, shape);
+                    continue;
+                }
+            };
             let (x1, y1, x2, y2) = (self.px(g.x1), self.py(g.y1), self.px(g.x2), self.py(g.y2));
 
             if a.is_static() {
@@ -483,27 +535,7 @@ impl Animation {
                 g.color.to_hex(),
                 num(g.width * LINE_WIDTH_SCALE)
             );
-            match a.vanish {
-                None => {
-                    s.push('>');
-                    if a.appear > EPS {
-                        let _ = write!(
-                            s,
-                            "<set attributeName=\"visibility\" to=\"hidden\" begin=\"0s\" dur=\"{}\"/>",
-                            secs(a.appear)
-                        );
-                    }
-                }
-                Some(vanish) => {
-                    s.push_str(" visibility=\"hidden\">");
-                    let _ = write!(
-                        s,
-                        "<set attributeName=\"visibility\" to=\"visible\" begin=\"{}\" dur=\"{}\"/>",
-                        secs(a.appear),
-                        secs(vanish - a.appear)
-                    );
-                }
-            }
+            a.write_visibility(s);
             if a.grow > 0.0 {
                 let (begin, dur) = (secs(a.appear), secs(a.grow.max(0.001)));
                 let _ = write!(
@@ -522,6 +554,66 @@ impl Animation {
             s.push_str("</line>\n");
         }
         flush(s, &mut pending);
+    }
+
+    fn write_shape(&self, s: &mut String, animation: &AnimDrawing, shape: &DrawingShape) {
+        let color = shape.color.to_hex();
+        let pen_width = num(shape.stroke_width());
+        let tag = match shape.kind {
+            ShapeKind::Rectangle(rect) => {
+                let (cx, cy) = (self.px(shape.x), self.py(shape.y));
+                let (width, height) = (rect.width * self.scale, rect.height * self.scale);
+                let _ = write!(
+                    s,
+                    "<rect x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\"",
+                    num(cx - width / 2.0),
+                    num(cy - height / 2.0),
+                    num(width),
+                    num(height)
+                );
+                if rect.filled {
+                    let _ = write!(s, " fill=\"{color}\"");
+                } else {
+                    let _ = write!(s, " stroke=\"{color}\" stroke-width=\"{pen_width}\"");
+                }
+                if rect.rotation != 0.0 {
+                    let _ = write!(
+                        s,
+                        " transform=\"rotate({} {} {})\"",
+                        rect.rotation,
+                        num(cx),
+                        num(cy)
+                    );
+                }
+                "rect"
+            }
+            ShapeKind::Circle { radius } => {
+                let _ = write!(
+                    s,
+                    "<circle cx=\"{}\" cy=\"{}\" r=\"{}\" stroke=\"{color}\" stroke-width=\"{pen_width}\"",
+                    num(self.px(shape.x)),
+                    num(self.py(shape.y)),
+                    num(radius * self.scale)
+                );
+                "circle"
+            }
+            ShapeKind::Point { size } => {
+                let _ = write!(
+                    s,
+                    "<circle cx=\"{}\" cy=\"{}\" r=\"{}\" fill=\"{color}\"",
+                    num(self.px(shape.x)),
+                    num(self.py(shape.y)),
+                    num(size / 2.0 * self.scale)
+                );
+                "circle"
+            }
+        };
+        if animation.is_static() {
+            s.push_str("/>\n");
+        } else {
+            animation.write_visibility(s);
+            let _ = writeln!(s, "</{tag}>");
+        }
     }
 
     fn write_marker(&self, s: &mut String) {
@@ -661,6 +753,96 @@ mod tests {
 
     fn approx(a: f64, b: f64) -> bool {
         (a - b).abs() < 0.01
+    }
+
+    #[test]
+    fn recorded_shapes_keep_their_geometry_timing_and_drawing_order() {
+        let program = crate::parse(concat!(
+            "ht\npensize 2\nrectangle(0, 0, 8, 4)\n",
+            "record \"shapes.svg\":\n",
+            "  wait 1\n  circle(8, 0, 4)\n  filledcircle(8, 0, 2)\n  point(8, 0, 2)\n",
+            "  line(0, 0, 8, 0)\n",
+            "  wait 2\n  clear\n  square(2, 0, 6)\n",
+        ))
+        .unwrap();
+        let run = crate::Interpreter::new().run_script(&program);
+        assert!(run.error.is_none(), "{:?}", run.error);
+        let opts = SvgOptions {
+            max_dimension: 16.0,
+            ..SvgOptions::default()
+        };
+        let a = precompute_recording(&run.ops, &find_recordings(&run.ops)[0], &opts);
+        assert_eq!(a.duration(), 3.0);
+        assert_eq!(a.element_count(), 6);
+        assert_eq!(
+            a.view_box(),
+            ViewBox {
+                x: -8.0,
+                y: -8.0,
+                width: 32.0,
+                height: 24.0
+            }
+        );
+
+        let svg = a.to_svg();
+        let elements: Vec<_> = svg
+            .lines()
+            .skip_while(|line| !line.starts_with("<g fill"))
+            .skip(1)
+            .take(6)
+            .collect();
+        assert!(elements[0].starts_with("<rect x=\"0\" y=\"2\" width=\"8\" height=\"4\""));
+        assert!(elements[0].contains("begin=\"0s\" dur=\"3s\""));
+        assert!(elements[1].starts_with(
+            "<circle cx=\"12\" cy=\"4\" r=\"4\" stroke=\"#000000\" stroke-width=\"4\""
+        ));
+        assert!(elements[2].starts_with("<circle cx=\"12\" cy=\"4\" r=\"2\" fill=\"#000000\""));
+        assert!(!elements[2].contains("stroke"));
+        assert!(elements[3].starts_with("<circle cx=\"12\" cy=\"4\" r=\"1\" fill=\"#000000\""));
+        assert!(
+            elements[1..=3]
+                .iter()
+                .all(|line| line.contains("begin=\"1s\" dur=\"2s\""))
+        );
+        assert!(elements[4].starts_with("<line "));
+        assert!(elements[5].starts_with("<rect x=\"3\" y=\"1\" width=\"6\" height=\"6\""));
+        assert!(elements[5].contains("to=\"hidden\" begin=\"0s\" dur=\"3s\""));
+    }
+
+    #[test]
+    fn svg_rotates_filled_and_outlined_rectangles_around_their_center() {
+        let program = crate::parse(concat!(
+            "ht\npensize 2\nrecord \"rotated.svg\":\n",
+            "  color \"red\"\n  filledrectangle(10, -5, 6, 4, rotate=90)\n",
+            "  wait 1\n  color \"blue\"\n  rectangle(10, -5, 6, 4, rotate=-90)\n",
+        ))
+        .unwrap();
+        let run = crate::Interpreter::new().run_script(&program);
+        assert!(run.error.is_none(), "{:?}", run.error);
+        let opts = SvgOptions {
+            max_dimension: 6.0,
+            ..SvgOptions::default()
+        };
+        let a = precompute_recording(&run.ops, &find_recordings(&run.ops)[0], &opts);
+        assert_eq!(a.duration(), 1.0);
+        assert_eq!(
+            a.view_box(),
+            ViewBox {
+                x: -8.0,
+                y: -8.0,
+                width: 20.0,
+                height: 22.0
+            }
+        );
+
+        let svg = a.to_svg();
+        let geometry = r#"<rect x="-1" y="1" width="6" height="4""#;
+        assert!(svg.contains(&format!(
+            r##"{geometry} fill="#ff0000" transform="rotate(90 2 3)"/>"##
+        )));
+        assert!(svg.contains(&format!(
+            r##"{geometry} stroke="#0000ff" stroke-width="4" transform="rotate(-90 2 3)""##
+        )));
     }
 
     #[test]
