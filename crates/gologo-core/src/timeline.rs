@@ -1,8 +1,8 @@
 //! When each op happens during an animation.
 //!
-//! Only real movement takes time: a `Line` with `speed > 0` takes
-//! `length / speed` seconds. Everything else is instant. A drawing that would
-//! take too long is sped up as a whole so it never exceeds `max_seconds`.
+//! Moves and lines at a positive speed take `length / speed` seconds. Waits
+//! add a pause. A drawing that would take too long is sped up as a whole so
+//! it never exceeds `max_seconds`.
 
 use crate::ops::Op;
 
@@ -37,11 +37,21 @@ pub fn build(ops: &[Op], instant_step: f64, max_seconds: f64) -> Timeline {
                 y2,
                 speed,
                 ..
+            }
+            | Op::Move {
+                x1,
+                y1,
+                x2,
+                y2,
+                speed,
+                ..
             } => {
                 if *speed > 0.0 {
                     (x2 - x1).hypot(y2 - y1) / speed
-                } else {
+                } else if matches!(op, Op::Line { .. }) {
                     instant_step
+                } else {
+                    0.0
                 }
             }
             Op::Wait(seconds) => *seconds,

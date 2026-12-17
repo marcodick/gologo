@@ -268,33 +268,42 @@ pub fn precompute(prefix: &Canvas, block: &[Op], opts: &SvgOptions) -> Animation
                 y1,
                 x2,
                 y2,
-                color,
-                width,
+                speed,
+                heading: h,
+                ..
+            }
+            | Op::Move {
+                x1,
+                y1,
+                x2,
+                y2,
                 speed,
                 heading: h,
             } => {
-                let grow = if *speed > 0.0 { tl.duration[i] } else { 0.0 };
-                drawings.push(AnimDrawing {
-                    drawing: Drawing::Line(Segment {
-                        x1: *x1,
-                        y1: *y1,
-                        x2: *x2,
-                        y2: *y2,
-                        color: *color,
-                        width: *width,
-                    }),
-                    appear: t,
-                    grow,
-                    vanish: None,
-                });
+                let duration = if *speed > 0.0 { tl.duration[i] } else { 0.0 };
+                if let Op::Line { color, width, .. } = op {
+                    drawings.push(AnimDrawing {
+                        drawing: Drawing::Line(Segment {
+                            x1: *x1,
+                            y1: *y1,
+                            x2: *x2,
+                            y2: *y2,
+                            color: *color,
+                            width: *width,
+                        }),
+                        appear: t,
+                        grow: duration,
+                        vanish: None,
+                    });
+                }
                 if *h != heading {
                     events.push(MarkerEvent::Turn { t, heading: *h });
                     heading = *h;
                 }
-                if grow > 0.0 {
+                if duration > 0.0 {
                     events.push(MarkerEvent::Move {
                         t,
-                        dur: grow,
+                        dur: duration,
                         from: (*x1, *y1),
                         to: (*x2, *y2),
                     });
@@ -1046,6 +1055,34 @@ mod tests {
             svg.contains("<g id=\"turtle\" transform=\"translate(1000 0)\" visibility=\"hidden\">"),
             "{svg}"
         );
+    }
+
+    #[test]
+    fn timed_pen_up_movement_animates_the_marker_and_delays_the_line() {
+        for hide in [false, true] {
+            let setup = if hide { "ht\n" } else { "" };
+            let program = crate::parse(&format!(
+                "{setup}record \"t.svg\":\n  speed 100\n  pu\n  fd 100\n  pd\n  fd 100\n"
+            ))
+            .unwrap();
+            let run = crate::Interpreter::new().run_script(&program);
+            assert!(run.error.is_none(), "{:?}", run.error);
+            let rec = &find_recordings(&run.ops)[0];
+            let animation = precompute_recording(&run.ops, rec, &SvgOptions::default());
+            assert_eq!(animation.duration(), 2.0);
+            assert_eq!(animation.segment_count(), 1);
+
+            let svg = animation.to_svg();
+            assert!(
+                svg.contains("attributeName=\"x2\" from=\"0\" to=\"0\" begin=\"1s\" dur=\"1s\"")
+            );
+            assert_eq!(svg.contains("id=\"turtle\""), !hide);
+            if !hide {
+                assert!(svg.contains(
+                    "type=\"translate\" from=\"0 1000\" to=\"0 500\" begin=\"0s\" dur=\"1s\""
+                ));
+            }
+        }
     }
 
     #[test]

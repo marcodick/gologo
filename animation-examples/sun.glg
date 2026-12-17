@@ -15,7 +15,7 @@ proc draw_sector(arc_step, gap_length, ray_length):
   pd
 
 color "red"
-speed 120
+speed 150
 ht
 pensize 6
 

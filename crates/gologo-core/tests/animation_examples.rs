@@ -36,8 +36,11 @@ fn every_example_runs_and_its_svg_is_up_to_date() {
         let program = parse(&source).unwrap_or_else(|e| panic!("{name}: {e}"));
         let result = gologo_core::with_big_stack(|| {
             let mut interpreter = Interpreter::new();
-            // The full-resolution Mandelbrot example needs the Unlimited toolbar mode.
-            interpreter.unlimited_statements = name == "mandelbrot.glg";
+            // Both Mandelbrot examples need the Unlimited toolbar mode.
+            interpreter.unlimited_statements = matches!(
+                name.as_ref(),
+                "mandelbrot.glg" | "mandelbrot_generalize.glg"
+            );
             interpreter.run_script(&program)
         });
         assert!(result.error.is_none(), "{name}: {:?}", result.error);

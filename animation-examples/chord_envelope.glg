@@ -1,0 +1,27 @@
+R = 800
+
+proc connect(i,j,N):
+  line( R*cos(360*i/N), R*sin(360*i/N), R*cos(360*j/N), R*sin(360*j/N) )
+
+proc rotating_chords(n,s):
+  if mod(s,2) == 0:
+    color "red"
+  else:
+    color "blue"
+  for i from 0 to n - 1:
+    for j from i+s to i+n-1 step s:
+      connect(i, mod(j,n), n)
+
+N = 60
+s = 6
+S = 20
+record str("chord_envelope_", N, "_", s, "_", S, ".svg"):
+  for stride from s to S:
+    reset
+    ht
+    pensize 1
+    rotating_chords(N, stride)
+    color "black"
+    for k from 0 to N-1:
+      point( R*cos(360*k/N), R*sin(360*k/N), 15 )
+    wait 1

@@ -8,11 +8,10 @@ speedstep = 20
 speedinc = 10
 speed speedstep
 
-segment = 0
 last_segment = 50
 
 record "spiral.svg":
-  while segment <= last_segment:
+  for segment from 0 to last_segment:
     color_index = mod(segment, 3)
     if color_index == 0:
       color "red"
@@ -28,8 +27,7 @@ record "spiral.svg":
       fd drawstep
     rt 90
 
-    segment = segment + 1
-    if mod(segment, 2) == 0:
+    if mod(segment, 2) == 1:
       drawstep = drawstep + drawinc
       speedstep = speedstep + speedinc
       speed speedstep

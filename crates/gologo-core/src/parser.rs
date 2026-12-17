@@ -53,8 +53,30 @@ fn is_command(name: &str) -> bool {
         pos: 0,
         depth: 0,
         context: BlockContext::TopLevel,
+        loop_depth: 0,
     };
     !matches!(probe.parse_command(name), Ok(None))
+}
+
+/// Whether `name` is a reserved built-in word (a command, `str`, or a built-in/math function).
+/// Keywords like `proc`, `if`, `break`, and `True` are already lexed as distinct tokens, not `Tok::Name`.
+fn reserved_kind(name: &str) -> Option<&'static str> {
+    if is_command(name) {
+        Some("command")
+    } else if name == "str" {
+        Some("built-in function")
+    } else if let Some(func) = Func::from_name(name) {
+        Some(func.kind())
+    } else {
+        None
+    }
+}
+
+fn function_call_example(name: &str) -> String {
+    match Func::from_name(name).map(Func::arity) {
+        Some(Arity::Exact(0)) => format!("{name}()"),
+        _ => format!("{name}(...)"),
+    }
 }
 
 pub fn parse(source: &str) -> Result<Program> {
@@ -64,6 +86,7 @@ pub fn parse(source: &str) -> Result<Program> {
         pos: 0,
         depth: 0,
         context: BlockContext::TopLevel,
+        loop_depth: 0,
     }
     .parse_program()
 }
@@ -73,6 +96,7 @@ struct Parser {
     pos: usize,
     depth: usize,
     context: BlockContext,
+    loop_depth: usize,
 }
 
 impl Parser {
@@ -203,8 +227,11 @@ impl Parser {
             Tok::Func => self.parse_func_def(),
             Tok::Return => self.parse_return(),
             Tok::Repeat => self.parse_repeat(),
+            Tok::For => self.parse_for(),
             Tok::If => self.parse_if(),
             Tok::While => self.parse_while(),
+            Tok::Break => self.parse_loop_control(StmtKind::Break, "break"),
+            Tok::Continue => self.parse_loop_control(StmtKind::Continue, "continue"),
             Tok::Record => self.parse_record(),
             Tok::Name(_) => self.parse_name_statement(),
             Tok::Elif | Tok::Else => Err(LogoError::new(
@@ -238,9 +265,9 @@ impl Parser {
         };
 
         if self.check(&Tok::Assign) {
-            if is_command(&name) {
+            if let Some(kind) = reserved_kind(&name) {
                 return Err(LogoError::new(
-                    format!("'{name}' is a command, so it can't be used as a variable name"),
+                    format!("'{name}' is a {kind}, so it can't be used as a variable name"),
                     line,
                 ));
             }
@@ -256,6 +283,16 @@ impl Parser {
         if let Some(kind) = self.parse_command(&name)? {
             self.end_of_statement()?;
             return Ok(Stmt { line, kind });
+        }
+
+        if let Some(kind) = reserved_kind(&name) {
+            let call = function_call_example(&name);
+            return Err(LogoError::new(
+                format!(
+                    "'{name}' is a {kind} that returns a value - use it in an expression, e.g. x = {call}"
+                ),
+                line,
+            ));
         }
 
         if self.check(&Tok::LParen) {
@@ -318,7 +355,7 @@ impl Parser {
                 let a0 = a.pop().unwrap();
                 Line(a0, b, c, d)
             }
-            "color" => Color(self.parse_color_name()?),
+            "color" => Color(self.parse_color_arg()?),
             "rgb" => {
                 let mut a = self.parse_paren_args(3)?;
                 let b = a.pop().unwrap();
@@ -339,13 +376,7 @@ impl Parser {
                 Tok::LParen,
                 "'(' - 'printsep' needs at least two values in parentheses, e.g. printsep(3, 4)",
             )?;
-            let mut args = Vec::new();
-            if !self.check(&Tok::RParen) {
-                args.push(self.parse_print_arg()?);
-                while self.eat(&Tok::Comma) {
-                    args.push(self.parse_print_arg()?);
-                }
-            }
+            let args = self.parse_positional_args()?;
             let close = self.expect(Tok::RParen, "')'")?;
             if args.len() < 2 {
                 return Err(LogoError::new(
@@ -356,42 +387,20 @@ impl Parser {
             }
             args
         } else if self.print_has_arg_list() {
-            self.expect(Tok::LParen, "'('")?;
-            let mut args = Vec::new();
-            if !self.check(&Tok::RParen) {
-                args.push(self.parse_print_arg()?);
-                while self.eat(&Tok::Comma) {
-                    args.push(self.parse_print_arg()?);
-                }
-            }
-            self.expect(Tok::RParen, "')'")?;
-            args
+            self.parse_call_args()?
         } else {
-            vec![self.parse_print_arg()?]
+            vec![self.parse_expr()?]
         };
         Ok(StmtKind::Print { args, spaced })
     }
 
-    fn parse_print_arg(&mut self) -> Result<PrintArg> {
-        if let Tok::Str(text) = &self.peek().tok {
-            let text = text.clone();
-            self.advance();
-            Ok(PrintArg::Text(text))
-        } else {
-            Ok(PrintArg::Value(self.parse_expr()?))
-        }
-    }
-
-    /// A single numeric argument is parsed as an expression so `print (2 + 3) * 4` still works.
+    /// A single argument is parsed as an expression so `print (2 + 3) * 4` still works.
     fn print_has_arg_list(&self) -> bool {
         if !self.check(&Tok::LParen) {
             return false;
         }
         let tokens = &self.tokens[self.pos + 1..];
-        if matches!(
-            tokens.first().map(|t| &t.tok),
-            Some(Tok::Str(_) | Tok::RParen)
-        ) {
+        if matches!(tokens.first().map(|t| &t.tok), Some(Tok::RParen)) {
             return true;
         }
         let mut depth = 0;
@@ -428,27 +437,23 @@ impl Parser {
         self.parse_expr()
     }
 
-    /// `color "name"` or `color("name")`.
-    fn parse_color_name(&mut self) -> Result<String> {
-        let parens = self.eat(&Tok::LParen);
-        let t = self.peek().clone();
-        let name = match t.tok {
-            Tok::Str(name) => {
-                self.advance();
-                name
-            }
-            _ => {
-                return Err(LogoError::new(
-                    "color needs a name in quotes, e.g. color \"red\" \
-                     (for red, green and blue numbers, use rgb(100, 234, 17))",
-                    t.line,
-                ));
-            }
+    /// `color <expr>` or `color(<expr>)`, e.g. `color "red"`, `color c`, or `color str(...)`.
+    fn parse_color_arg(&mut self) -> Result<Expr> {
+        let hint = |line| {
+            LogoError::new(
+                "color needs a color name as text, e.g. color \"red\" \
+                 (for red, green and blue numbers, use rgb(100, 234, 17))",
+                line,
+            )
         };
-        if parens {
-            self.expect(Tok::RParen, "')'")?;
+        if self.check(&Tok::Newline) || self.at_end() || self.print_has_arg_list() {
+            return Err(hint(self.peek().line));
         }
-        Ok(name)
+        let expr = self.parse_expr()?;
+        if matches!(self.peek().tok, Tok::Number(_)) {
+            return Err(hint(self.peek().line));
+        }
+        Ok(expr)
     }
 
     /// `'(' expr (',' expr){count-1} ')'`
@@ -548,22 +553,13 @@ impl Parser {
         what: &str,
     ) -> Result<(String, Vec<String>)> {
         let (name, name_line) = self.expect_name(&format!("a {what} name after '{keyword}'"))?;
-        // A procedure or function with such a name could never be called: the command (or math
-        // function) wins.
-        if is_command(&name) {
+        // A procedure or function with such a name could never be called: the command or built-in
+        // function wins.
+        if let Some(kind) = reserved_kind(&name) {
             return Err(LogoError::new(
                 format!(
-                    "'{name}' is already a command, so it can't be the name of a {what} - \
+                    "'{name}' is already a {kind}, so it can't be the name of a {what} - \
                      choose another name"
-                ),
-                name_line,
-            ));
-        }
-        if Func::from_name(&name).is_some() {
-            return Err(LogoError::new(
-                format!(
-                    "'{name}' is already a math function, so it can't be the name of a \
-                     {what} - choose another name"
                 ),
                 name_line,
             ));
@@ -571,9 +567,9 @@ impl Parser {
         self.expect(Tok::LParen, "'('")?;
         let mut params = Vec::new();
         if !self.check(&Tok::RParen) {
-            params.push(self.expect_name("a parameter name")?.0);
+            params.push(self.parse_param_name()?);
             while self.eat(&Tok::Comma) {
-                params.push(self.expect_name("a parameter name")?.0);
+                params.push(self.parse_param_name()?);
             }
         }
         self.expect(Tok::RParen, "')'")?;
@@ -581,12 +577,45 @@ impl Parser {
         Ok((name, params))
     }
 
+    fn parse_param_name(&mut self) -> Result<String> {
+        let (param, line) = self.expect_name("a parameter name")?;
+        if let Some(kind) = reserved_kind(&param) {
+            return Err(LogoError::new(
+                format!("'{param}' is a {kind}, so it can't be used as a parameter name"),
+                line,
+            ));
+        }
+        Ok(param)
+    }
+
     fn parse_body_in_context(&mut self, context: BlockContext) -> Result<Vec<Stmt>> {
-        let prev = self.context;
+        let prev_context = self.context;
+        let prev_loop_depth = self.loop_depth;
         self.context = context;
+        self.loop_depth = 0;
         let body = self.parse_block();
-        self.context = prev;
+        self.context = prev_context;
+        self.loop_depth = prev_loop_depth;
         body
+    }
+
+    fn parse_loop_block(&mut self) -> Result<Vec<Stmt>> {
+        self.loop_depth += 1;
+        let body = self.parse_block();
+        self.loop_depth -= 1;
+        body
+    }
+
+    fn parse_loop_control(&mut self, kind: StmtKind, word: &str) -> Result<Stmt> {
+        let line = self.advance().line;
+        if self.loop_depth == 0 {
+            return Err(LogoError::new(
+                format!("'{word}' can only be used inside a loop ('repeat', 'for', or 'while')"),
+                line,
+            ));
+        }
+        self.end_of_statement()?;
+        Ok(Stmt { line, kind })
     }
 
     fn parse_proc_def(&mut self) -> Result<Stmt> {
@@ -659,10 +688,42 @@ impl Parser {
         let line = self.advance().line;
         let count = self.parse_expr()?;
         self.expect(Tok::Colon, "':'")?;
-        let body = self.parse_block()?;
+        let body = self.parse_loop_block()?;
         Ok(Stmt {
             line,
             kind: StmtKind::Repeat { count, body },
+        })
+    }
+
+    fn parse_for(&mut self) -> Result<Stmt> {
+        let line = self.advance().line;
+        let (variable, name_line) = self.expect_name("a loop variable after 'for'")?;
+        if let Some(kind) = reserved_kind(&variable) {
+            return Err(LogoError::new(
+                format!("'{variable}' is a {kind}, so it can't be used as a variable name"),
+                name_line,
+            ));
+        }
+        self.expect(Tok::Name("from".into()), "'from' after the loop variable")?;
+        let start = self.parse_expr()?;
+        self.expect(Tok::Name("to".into()), "'to' after the starting value")?;
+        let end = self.parse_expr()?;
+        let step = if self.eat(&Tok::Name("step".into())) {
+            Some(self.parse_expr()?)
+        } else {
+            None
+        };
+        self.expect(Tok::Colon, "':'")?;
+        let body = self.parse_loop_block()?;
+        Ok(Stmt {
+            line,
+            kind: StmtKind::For {
+                variable,
+                start,
+                end,
+                step,
+                body,
+            },
         })
     }
 
@@ -698,7 +759,7 @@ impl Parser {
         let line = self.advance().line;
         let cond = self.parse_expr()?;
         self.expect(Tok::Colon, "':'")?;
-        let body = self.parse_block()?;
+        let body = self.parse_loop_block()?;
         Ok(Stmt {
             line,
             kind: StmtKind::While { cond, body },
@@ -707,23 +768,7 @@ impl Parser {
 
     fn parse_record(&mut self) -> Result<Stmt> {
         let line = self.advance().line;
-        let t = self.peek().clone();
-        let filename = match t.tok {
-            Tok::Str(s) => {
-                self.advance();
-                s
-            }
-            other => {
-                return Err(LogoError::new(
-                    format!(
-                        "expected a file name in quotes after 'record', e.g. \
-                         record \"drawing.svg\": - but found {}",
-                        other.describe()
-                    ),
-                    t.line,
-                ));
-            }
-        };
+        let filename = self.parse_expr()?;
         self.expect(Tok::Colon, "':'")?;
         let body = self.parse_block()?;
         Ok(Stmt {
@@ -887,6 +932,10 @@ impl Parser {
                 self.advance();
                 Ok(Expr::Bool(b))
             }
+            Tok::Str(text) => {
+                self.advance();
+                Ok(Expr::Text(text))
+            }
             Tok::LParen => {
                 self.advance();
                 let e = self.guarded(|p| p.parse_expr())?;
@@ -897,6 +946,9 @@ impl Parser {
                 self.advance();
                 if self.check(&Tok::LParen) {
                     let args = self.guarded(|p| p.parse_call_args())?;
+                    if name == "str" {
+                        return Ok(Expr::StrCall(args));
+                    }
                     if let Some(func) = Func::from_name(&name) {
                         return Ok(Expr::Call {
                             func,
@@ -915,6 +967,15 @@ impl Parser {
                         args,
                         line: tok.line,
                     });
+                }
+                if let Some(kind) = reserved_kind(&name) {
+                    let message = if is_command(&name) {
+                        format!("'{name}' is a {kind}, so it can't be used as a variable")
+                    } else {
+                        let call = function_call_example(&name);
+                        format!("'{name}' is a {kind} - call it with parentheses, e.g. {call}")
+                    };
+                    return Err(LogoError::new(message, tok.line));
                 }
                 Ok(Expr::Var {
                     name,
@@ -1007,12 +1068,34 @@ mod tests {
 
     #[test]
     fn color_takes_a_name_and_rgb_takes_three_numbers() {
-        assert_eq!(stmts("color \"red\""), vec![StmtKind::Color("red".into())]);
-        assert_eq!(stmts("color(\"red\")"), vec![StmtKind::Color("red".into())]);
+        assert_eq!(
+            stmts("color \"red\""),
+            vec![StmtKind::Color(Expr::Text("red".into()))]
+        );
+        assert_eq!(
+            stmts("color(\"red\")"),
+            vec![StmtKind::Color(Expr::Text("red".into()))]
+        );
         assert_eq!(
             stmts("color (\"light blue\")"),
-            vec![StmtKind::Color("light blue".into())]
+            vec![StmtKind::Color(Expr::Text("light blue".into()))]
         );
+        assert!(matches!(
+            &stmts("color c")[0],
+            StmtKind::Color(Expr::Var { name, .. }) if name == "c"
+        ));
+        assert!(matches!(
+            &stmts("color(c)")[0],
+            StmtKind::Color(Expr::Var { name, .. }) if name == "c"
+        ));
+        assert!(matches!(
+            &stmts("color str(\"light \", \"blue\")")[0],
+            StmtKind::Color(Expr::StrCall(args)) if args.len() == 2
+        ));
+        assert!(matches!(
+            &stmts("color(str(\"light \", \"blue\"))")[0],
+            StmtKind::Color(Expr::StrCall(args)) if args.len() == 2
+        ));
         match &stmts("rgb(100, 234, 17)")[0] {
             StmtKind::Rgb(Expr::Num(r), Expr::Num(g), Expr::Num(b)) => {
                 assert_eq!((*r, *g, *b), (100.0, 234.0, 17.0));
@@ -1028,24 +1111,26 @@ mod tests {
 
     #[test]
     fn color_and_rgb_mistakes_get_helpful_messages() {
-        // `color` wants a quoted name; numbers (the old way) and bare words point to rgb()
+        // `color` wants a single text expression; multiple numbers (the old way) point to rgb()
         for bad in [
             "color 100 234 17",
             "color(100, 234, 17)",
-            "color red",
-            "color(red)",
+            "color(\"red\", \"blue\")",
             "color()",
             "color",
         ] {
             let e = parse(bad).unwrap_err();
-            assert!(e.message.contains("name in quotes"), "{bad}: {}", e.message);
+            assert!(
+                e.message.contains("color name as text"),
+                "{bad}: {}",
+                e.message
+            );
             assert!(
                 e.message.contains("rgb(100, 234, 17)"),
                 "{bad}: {}",
                 e.message
             );
         }
-        assert!(parse("color(\"red\", \"blue\")").is_err());
         assert!(parse("color(\"red\"").is_err());
         assert!(parse("color \"red\")").is_err());
         // rgb needs exactly three values, in parentheses
@@ -1129,6 +1214,30 @@ mod tests {
     }
 
     #[test]
+    fn for_headers_accept_expressions_and_contextual_keywords() {
+        let kinds = stmts("for i from from + 1 to to step step:\n  print i\n");
+        assert!(matches!(
+            &kinds[0],
+            StmtKind::For { variable, step: Some(Expr::Var { name, .. }), body, .. }
+                if variable == "i" && name == "step" && body.len() == 1
+        ));
+        assert!(parse("from = 1\nto = 10\nstep = 2\n").is_ok());
+        for (src, message) in [
+            ("for i 1 to 3:\n  print i", "'from'"),
+            ("for i from 1 3:\n  print i", "'to'"),
+            ("for i from 1 to 3 step:\n  print i", "expected a value"),
+            (
+                "for fd from 1 to 3:\n  print fd",
+                "can't be used as a variable",
+            ),
+        ] {
+            let error = parse(src).unwrap_err();
+            assert_eq!(error.line, 1);
+            assert!(error.message.contains(message), "{src}: {error}");
+        }
+    }
+
+    #[test]
     fn proc_definition_and_call() {
         let k = stmts("proc sq(a, b):\n  fd a\n\nsq(1, 2)\n");
         match &k[0] {
@@ -1145,7 +1254,7 @@ mod tests {
     fn record_block() {
         let k = stmts("record \"a.svg\":\n  fd 1\n");
         assert!(
-            matches!(&k[0], StmtKind::Record { filename, body } if filename == "a.svg" && body.len() == 1)
+            matches!(&k[0], StmtKind::Record { filename: Expr::Text(filename), body } if filename == "a.svg" && body.len() == 1)
         );
         assert!(parse("record a.svg:\n  fd 1").is_err());
     }
@@ -1225,21 +1334,102 @@ mod tests {
                 "{name}: {}",
                 e.message
             );
+            for bad_param in [
+                format!("proc f({name}):\n  print 1\n"),
+                format!("func f({name}):\n  return 1\n"),
+            ] {
+                let e = parse(&bad_param).unwrap_err();
+                assert!(
+                    e.message.contains("can't be used as a parameter"),
+                    "{bad_param}: {}",
+                    e.message
+                );
+            }
+            let e = parse(&format!("for {name} from 1 to 3:\n  print 1\n")).unwrap_err();
+            assert!(
+                e.message.contains("can't be used as a variable"),
+                "{name}: {}",
+                e.message
+            );
+            let e = parse(&format!("print {name}\n")).unwrap_err();
+            assert!(
+                e.message.contains("can't be used as a variable"),
+                "{name}: {}",
+                e.message
+            );
         }
         for name in [
-            "sin", "cos", "tan", "asin", "acos", "atan", "sqrt", "abs", "pow", "mod",
+            "sin", "cos", "tan", "asin", "acos", "atan", "sqrt", "abs", "floor", "ceil", "round",
+            "log", "exp", "pow", "mod", "min", "max", "random", "randint", "xcoor", "ycoor",
+            "heading", "str",
         ] {
+            let expected_kind = if matches!(
+                name,
+                "str" | "random" | "randint" | "xcoor" | "ycoor" | "heading"
+            ) {
+                "built-in function"
+            } else {
+                "math function"
+            };
             for def in [
                 format!("proc {name}(n):\n  fd n\n"),
                 format!("func {name}(n):\n  return n\n"),
             ] {
                 let e = parse(&def).unwrap_err();
                 assert!(
-                    e.message.contains("already a math function"),
+                    e.message.contains(&format!("already a {expected_kind}")),
                     "{def}: {}",
                     e.message
                 );
             }
+            let e = parse(&format!("{name} = 1\n")).unwrap_err();
+            assert!(
+                e.message.contains("can't be used as a variable"),
+                "{name}: {}",
+                e.message
+            );
+            let e = parse(&format!("proc f({name}):\n  print 1\n")).unwrap_err();
+            assert!(
+                e.message.contains("can't be used as a parameter"),
+                "{name}: {}",
+                e.message
+            );
+            let e = parse(&format!("for {name} from 1 to 3:\n  print 1\n")).unwrap_err();
+            assert!(
+                e.message.contains("can't be used as a variable"),
+                "{name}: {}",
+                e.message
+            );
+            let e = parse(&format!("print {name}\n")).unwrap_err();
+            assert!(e.message.contains("parentheses"), "{name}: {}", e.message);
+            let e = parse(&format!("{name}()\n")).unwrap_err();
+            assert!(
+                e.message.contains("returns a value"),
+                "{name}(): {}",
+                e.message
+            );
+        }
+        for kw in [
+            "proc", "func", "return", "repeat", "for", "if", "elif", "else", "while", "break",
+            "continue", "record", "and", "or", "not", "True", "False",
+        ] {
+            assert!(parse(&format!("{kw} = 1\n")).is_err(), "{kw} = 1");
+            assert!(
+                parse(&format!("proc {kw}():\n  pu\n")).is_err(),
+                "proc {kw}"
+            );
+            assert!(
+                parse(&format!("func {kw}():\n  return 1\n")).is_err(),
+                "func {kw}"
+            );
+            assert!(
+                parse(&format!("proc f({kw}):\n  pu\n")).is_err(),
+                "param {kw}"
+            );
+            assert!(
+                parse(&format!("for {kw} from 1 to 3:\n  pu\n")).is_err(),
+                "for {kw}"
+            );
         }
         // ordinary names, and the old names of renamed commands, are fine
         assert!(parse("proc draw_square(n):\n  fd n\n").is_ok());
@@ -1284,6 +1474,56 @@ mod tests {
         assert!(parse("func f(x):\n  proc p():\n    return 1\n  return x\n").is_err());
         assert!(parse("proc p(x):\n  func f(y):\n    return y\n  return\n").is_ok());
         assert!(parse("proc p(x):\n  func f(y):\n    return\n  return\n").is_err());
+    }
+
+    #[test]
+    fn break_and_continue_parsing() {
+        // allowed in repeat, for, while (including nested if/record and loops inside proc/func)
+        assert!(parse("repeat 5:\n  break\n").is_ok());
+        assert!(parse("repeat 5:\n  continue\n").is_ok());
+        assert!(
+            parse("for i from 1 to 5:\n  if i == 3:\n    break\n  else:\n    continue\n").is_ok()
+        );
+        assert!(parse("while True:\n  record \"a.svg\":\n    break\n").is_ok());
+        assert!(parse("proc p():\n  repeat 3:\n    break\n").is_ok());
+        assert!(parse("func f():\n  for i from 1 to 5:\n    if i == 2:\n      continue\n    if i == 4:\n      break\n  return 1\n").is_ok());
+
+        // rejected outside loops, including inside proc/func declared within a loop
+        for (src, word) in [
+            ("break\n", "break"),
+            ("continue\n", "continue"),
+            ("if True:\n  break\n", "break"),
+            ("proc p():\n  continue\n", "continue"),
+            ("func f():\n  break\n  return 1\n", "break"),
+            ("repeat 3:\n  proc p():\n    break\n", "break"),
+            (
+                "while True:\n  func f():\n    continue\n    return 1\n",
+                "continue",
+            ),
+        ] {
+            let e = parse(src).unwrap_err();
+            assert!(
+                e.message
+                    .contains(&format!("'{word}' can only be used inside a loop")),
+                "{src}: {}",
+                e.message
+            );
+        }
+
+        // trailing tokens after break/continue are rejected
+        assert!(parse("repeat 3:\n  break 1\n").is_err());
+        assert!(parse("repeat 3:\n  continue 1\n").is_err());
+        assert!(parse("repeat 3:\n  break()\n").is_err());
+
+        // 0-arg built-in functions hint empty parens when referenced without parens
+        for name in ["random", "xcoor", "ycoor", "heading"] {
+            let e = parse(&format!("print {name}\n")).unwrap_err();
+            assert!(
+                e.message.contains(&format!("{name}()")),
+                "{name}: {}",
+                e.message
+            );
+        }
     }
 
     #[test]

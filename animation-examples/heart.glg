@@ -15,14 +15,12 @@ func heart_y(t):
 instant
 ht
 scale = 25
-step = 0.25
+angle_step = 0.25
 delay = 0.0025
 pensize 3
 color "pink"
 
 record "heart.svg":
-  t = 360
-  while t > 0:
+  for t from 360 to angle_step step -angle_step:
     line(0, 0, heart_x(t)*scale, heart_y(t)*scale)
     wait delay
-    t = t - step

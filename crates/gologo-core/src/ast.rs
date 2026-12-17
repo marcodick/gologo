@@ -21,7 +21,33 @@ pub enum CmpOp {
     Ne,
 }
 
-/// The built-in math functions. Trig functions work in degrees.
+/// How many arguments a built-in function accepts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Arity {
+    Exact(usize),
+    Range(usize, usize),
+    AtLeast(usize),
+}
+
+impl Arity {
+    pub fn matches(self, count: usize) -> bool {
+        match self {
+            Arity::Exact(n) => count == n,
+            Arity::Range(min, max) => (min..=max).contains(&count),
+            Arity::AtLeast(min) => count >= min,
+        }
+    }
+
+    pub fn describe(self) -> String {
+        match self {
+            Arity::Exact(n) => format!("{n} argument(s)"),
+            Arity::Range(min, max) => format!("{min} or {max} argument(s)"),
+            Arity::AtLeast(min) => format!("at least {min} argument(s)"),
+        }
+    }
+}
+
+/// Built-in functions that return a number. Trig functions work in degrees.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Func {
     Sin,
@@ -32,9 +58,21 @@ pub enum Func {
     Atan,
     Sqrt,
     Abs,
+    Floor,
+    Ceil,
+    Round,
+    Log,
+    Exp,
     /// `pow(a, b)`: a to the power b, the same as `a ^ b`.
     Pow,
     Mod,
+    Min,
+    Max,
+    Random,
+    RandInt,
+    XCoor,
+    YCoor,
+    Heading,
 }
 
 impl Func {
@@ -48,8 +86,20 @@ impl Func {
             "atan" => Func::Atan,
             "sqrt" => Func::Sqrt,
             "abs" => Func::Abs,
+            "floor" => Func::Floor,
+            "ceil" => Func::Ceil,
+            "round" => Func::Round,
+            "log" => Func::Log,
+            "exp" => Func::Exp,
             "pow" => Func::Pow,
             "mod" => Func::Mod,
+            "min" => Func::Min,
+            "max" => Func::Max,
+            "random" => Func::Random,
+            "randint" => Func::RandInt,
+            "xcoor" => Func::XCoor,
+            "ycoor" => Func::YCoor,
+            "heading" => Func::Heading,
             _ => return None,
         })
     }
@@ -64,16 +114,50 @@ impl Func {
             Func::Atan => "atan",
             Func::Sqrt => "sqrt",
             Func::Abs => "abs",
+            Func::Floor => "floor",
+            Func::Ceil => "ceil",
+            Func::Round => "round",
+            Func::Log => "log",
+            Func::Exp => "exp",
             Func::Pow => "pow",
             Func::Mod => "mod",
+            Func::Min => "min",
+            Func::Max => "max",
+            Func::Random => "random",
+            Func::RandInt => "randint",
+            Func::XCoor => "xcoor",
+            Func::YCoor => "ycoor",
+            Func::Heading => "heading",
         }
     }
 
-    pub fn arity(self) -> usize {
-        if matches!(self, Func::Pow | Func::Mod) {
-            2
-        } else {
-            1
+    pub fn kind(self) -> &'static str {
+        match self {
+            Func::Random | Func::RandInt | Func::XCoor | Func::YCoor | Func::Heading => {
+                "built-in function"
+            }
+            _ => "math function",
+        }
+    }
+
+    pub fn arity(self) -> Arity {
+        match self {
+            Func::Random | Func::XCoor | Func::YCoor | Func::Heading => Arity::Exact(0),
+            Func::Log => Arity::Range(1, 2),
+            Func::Pow | Func::Mod | Func::RandInt => Arity::Exact(2),
+            Func::Min | Func::Max => Arity::AtLeast(1),
+            Func::Sin
+            | Func::Cos
+            | Func::Tan
+            | Func::Asin
+            | Func::Acos
+            | Func::Atan
+            | Func::Sqrt
+            | Func::Abs
+            | Func::Floor
+            | Func::Ceil
+            | Func::Round
+            | Func::Exp => Arity::Exact(1),
         }
     }
 }
@@ -82,6 +166,7 @@ impl Func {
 pub enum Expr {
     Num(f64),
     Bool(bool),
+    Text(String),
     Var {
         name: String,
         line: usize,
@@ -112,17 +197,12 @@ pub enum Expr {
         args: Vec<Expr>,
         line: usize,
     },
+    StrCall(Vec<Expr>),
     UserCall {
         name: String,
         args: Vec<Expr>,
         line: usize,
     },
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub enum PrintArg {
-    Text(String),
-    Value(Expr),
 }
 
 pub(crate) fn is_rectangle_command(name: &str) -> bool {
@@ -181,12 +261,12 @@ pub enum StmtKind {
     TimeLimit(Expr),
     SetXY(Expr, Expr),
     Line(Expr, Expr, Expr, Expr),
-    /// `color "red"`
-    Color(String),
+    /// `color "red"` or `color expr`
+    Color(Expr),
     /// `rgb(100, 234, 17)`
     Rgb(Expr, Expr, Expr),
     Print {
-        args: Vec<PrintArg>,
+        args: Vec<Expr>,
         spaced: bool,
     },
     Assign {
@@ -196,6 +276,8 @@ pub enum StmtKind {
     ProcDef(Arc<ProcDef>),
     FuncDef(Arc<FuncDef>),
     Return(Option<Expr>),
+    Break,
+    Continue,
     Call {
         name: String,
         args: Vec<Expr>,
@@ -209,6 +291,13 @@ pub enum StmtKind {
         count: Expr,
         body: Vec<Stmt>,
     },
+    For {
+        variable: String,
+        start: Expr,
+        end: Expr,
+        step: Option<Expr>,
+        body: Vec<Stmt>,
+    },
     If {
         branches: Vec<(Expr, Vec<Stmt>)>,
         else_body: Vec<Stmt>,
@@ -218,7 +307,7 @@ pub enum StmtKind {
         body: Vec<Stmt>,
     },
     Record {
-        filename: String,
+        filename: Expr,
         body: Vec<Stmt>,
     },
 }

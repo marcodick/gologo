@@ -10,17 +10,17 @@ func draw_nested_square(side):
     fd side
     rt 90
   pu
+  instant
   fd side * r
   rt turn
   pd
   return side*shrink
 
 ht
-pen_width = 14
 side = 800
 
 record "nested_square.svg":
-  repeat 17:
+  for pen_width from 14 to 2 step -0.75:
     pensize pen_width
     repeat 3:
       color "red"
@@ -31,4 +31,3 @@ record "nested_square.svg":
       side = draw_nested_square(side)
       color "green"
       side = draw_nested_square(side)
-    pen_width = pen_width - 0.75

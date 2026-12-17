@@ -1,0 +1,64 @@
+# The Mandelbrot set. Switch the button beside Examples to Unlimited before running this program.
+#
+# Pick complex numbers d,c. Start with z_0 = 0 and keep doing z_{t+1} = pow(z_t,3) + d * z_t + c.
+# Find the minimum T such that among z_0, z_1, ..., z_T, at least two of them satisfy |z_t| >= 2; cap T by 21.
+
+dr = -1.5
+di = 0.0
+
+func determine_color(cr,ci):
+  zr = 0.0
+  zi = 0.0
+  count_violate = 0
+
+  for limit from 20 to 0 step -1:
+    ar = zr * zr - zi * zi
+    ai = 2 * zr * zi
+    br = ar * zr - ai * zi
+    bi = ar * zi + ai * zr
+    tmpr = br + dr * zr - di * zi + cr
+    tmpi = bi + dr * zi + di * zr + ci
+    zr = tmpr
+    zi = tmpi
+    if (zr * zr + zi * zi) >= 4.0:
+      count_violate = count_violate + 1
+      if count_violate == 2:
+        break
+
+  return limit
+
+instant
+ht
+minx = -1.4
+maxx = 1.4
+miny = -0.5
+maxy = 0.5
+
+delta = 1.0/1000.0
+
+left = minx / delta
+right = maxx / delta
+bottom = miny / delta
+top = maxy / delta
+
+for cur_y from bottom to top:
+  cur_shade = -1
+
+  for cur_x from left to right:
+    next_shade = determine_color(cur_x*delta, cur_y*delta)
+    if next_shade == cur_shade:
+      center_x = center_x + 1
+      w = w + 2.0
+    else:
+      if cur_shade != -1:
+        rgb(128 + 127 * sin(cur_shade*10), 128 + 127 * sin(cur_shade*10+60), 128 + 127 * sin(cur_shade*10+240))
+        filledrectangle(center_x, cur_y*2, w, 4)
+      center_x = cur_x*2
+      w = 4
+      cur_shade = next_shade
+
+  rgb(128 + 127 * sin(cur_shade*10), 128 + 127 * sin(cur_shade*10+60), 128 + 127 * sin(cur_shade*10+240))
+  filledrectangle(center_x, cur_y*2, w, 4)
+
+record "mandelbrot_generalize.svg":
+  ht

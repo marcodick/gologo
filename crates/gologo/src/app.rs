@@ -68,21 +68,22 @@ enum LogTarget {
     Transcript,
 }
 
-/// A segment that is currently being drawn (growing) during playback.
+/// The turtle's current move during playback, with a stroke if the pen is down.
 #[derive(Clone, Copy)]
 struct InProgress {
-    seg: Segment,
-    heading: f64,
-    /// 0..1: how much of the segment is drawn so far.
+    from: (f64, f64),
+    to: Pose,
+    stroke: Option<(Rgb, f64)>,
+    /// 0..1: how far the turtle has moved.
     fraction: f64,
 }
 
 impl InProgress {
-    /// The end of the part of the segment that is drawn so far (where the turtle is).
+    /// The turtle's position at the current point in the move.
     fn end_point(&self) -> (f64, f64) {
         (
-            self.seg.x1 + (self.seg.x2 - self.seg.x1) * self.fraction,
-            self.seg.y1 + (self.seg.y2 - self.seg.y1) * self.fraction,
+            self.from.0 + (self.to.x - self.from.0) * self.fraction,
+            self.from.1 + (self.to.y - self.from.1) * self.fraction,
         )
     }
 }
@@ -133,6 +134,7 @@ impl Playback {
 #[derive(Clone)]
 enum Pending {
     Quit,
+    New,
     Open(PathBuf),
     Example(&'static str),
 }
@@ -617,7 +619,7 @@ impl GoLoGoApp {
     }
 
     /// Applies every step of `pb` that is finished `t` seconds after it started, and works out
-    /// which line is being drawn at that moment.
+    /// where the turtle is if it is still moving.
     fn advance(&mut self, pb: &mut Playback, t: f64) {
         pb.in_progress = None;
         while pb.applied < pb.run.ops.len() {
@@ -628,31 +630,42 @@ impl GoLoGoApp {
                 pb.applied += 1;
                 continue;
             }
-            if let Op::Line {
-                x1,
-                y1,
-                x2,
-                y2,
-                color,
-                width,
-                heading,
-                ..
-            } = &pb.run.ops[pb.applied]
-                && start <= t
-                && duration > 0.0
-            {
-                pb.in_progress = Some(InProgress {
-                    seg: Segment {
-                        x1: *x1,
-                        y1: *y1,
-                        x2: *x2,
-                        y2: *y2,
-                        color: *color,
-                        width: *width,
-                    },
-                    heading: *heading,
-                    fraction: ((t - start) / duration).clamp(0.0, 1.0),
-                });
+            let op = &pb.run.ops[pb.applied];
+            if start <= t && duration > 0.0 {
+                match op {
+                    Op::Line {
+                        x1,
+                        y1,
+                        x2,
+                        y2,
+                        heading,
+                        ..
+                    }
+                    | Op::Move {
+                        x1,
+                        y1,
+                        x2,
+                        y2,
+                        heading,
+                        ..
+                    } => {
+                        let stroke = match op {
+                            Op::Line { color, width, .. } => Some((*color, *width)),
+                            _ => None,
+                        };
+                        pb.in_progress = Some(InProgress {
+                            from: (*x1, *y1),
+                            to: Pose {
+                                x: *x2,
+                                y: *y2,
+                                heading: *heading,
+                            },
+                            stroke,
+                            fraction: ((t - start) / duration).clamp(0.0, 1.0),
+                        });
+                    }
+                    _ => {}
+                }
             }
             break;
         }
@@ -924,6 +937,7 @@ impl GoLoGoApp {
                 self.force_quit = true;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
+            Pending::New => self.new_script(),
             Pending::Open(path) => {
                 self.open_path(&path);
             }
@@ -976,6 +990,7 @@ impl GoLoGoApp {
         };
         let consequence = match action {
             Pending::Quit => "It will be lost if you close GoLoGo without saving it.",
+            Pending::New => "It will be lost if you start a new program without saving it.",
             Pending::Open(_) => "It will be lost if you open another program without saving it.",
             Pending::Example(_) => "It will be lost if you load an example without saving it.",
         };
@@ -1007,6 +1022,15 @@ impl GoLoGoApp {
         }
     }
 
+    fn new_script(&mut self) {
+        self.code.clear();
+        self.saved_code.clear();
+        self.error_line = None;
+        self.scroll_to_error = false;
+        self.current_file = None;
+        self.mode = Mode::Script;
+    }
+
     fn load_example(&mut self, ctx: &egui::Context, source: &str) {
         self.code = source.to_string();
         // An example is a new program: Save must not overwrite the file that was open before,
@@ -1034,6 +1058,9 @@ impl GoLoGoApp {
         }
         if pressed(ctx, Modifiers::COMMAND, Key::S) {
             self.save(ctx);
+        }
+        if pressed(ctx, Modifiers::COMMAND, Key::N) {
+            self.request(ctx, Pending::New);
         }
         if pressed(ctx, Modifiers::COMMAND, Key::O) {
             self.start_dialog(ctx, DialogKind::Open);
@@ -1290,10 +1317,9 @@ impl GoLoGoApp {
         }
 
         let visible = rect.expand(64.0);
-        let draw = |seg: &Segment, end: Option<(f64, f64)>| {
+        let draw = |seg: &Segment| {
             let p1 = self.screen_pos(center, seg.x1, seg.y1);
-            let (ex, ey) = end.unwrap_or((seg.x2, seg.y2));
-            let p2 = self.screen_pos(center, ex, ey);
+            let p2 = self.screen_pos(center, seg.x2, seg.y2);
             // Skip segments that are completely off screen.
             if p1.x.max(p2.x) < visible.left()
                 || p1.x.min(p2.x) > visible.right()
@@ -1312,12 +1338,12 @@ impl GoLoGoApp {
         };
         for drawing in &self.canvas.drawings {
             match drawing {
-                Drawing::Line(seg) => draw(seg, None),
+                Drawing::Line(seg) => draw(seg),
                 Drawing::Shape(shape) => self.paint_shape(painter, center, shape),
             }
         }
 
-        // the turtle: at the end of the finished drawing, or riding the growing segment
+        // The turtle is at its last completed pose or partway through a move.
         let mut turtle = (
             self.canvas.pose.x,
             self.canvas.pose.y,
@@ -1325,8 +1351,17 @@ impl GoLoGoApp {
         );
         if let Some(ip) = self.playback.as_ref().and_then(|p| p.in_progress) {
             let (ex, ey) = ip.end_point();
-            draw(&ip.seg, Some((ex, ey)));
-            turtle = (ex, ey, ip.heading);
+            if let Some((color, width)) = ip.stroke {
+                draw(&Segment {
+                    x1: ip.from.0,
+                    y1: ip.from.1,
+                    x2: ex,
+                    y2: ey,
+                    color,
+                    width,
+                });
+            }
+            turtle = (ex, ey, ip.to.heading);
         }
         if self.canvas.turtle_visible {
             let at = self.screen_pos(center, turtle.0, turtle.1);
@@ -1367,6 +1402,9 @@ impl GoLoGoApp {
         ui.horizontal_wrapped(|ui| {
             if ui.button("Run (Ctrl+Enter)").clicked() {
                 self.run_script(&ctx);
+            }
+            if ui.button("New").clicked() {
+                self.request(&ctx, Pending::New);
             }
             if ui.button("Open...").clicked() {
                 self.start_dialog(&ctx, DialogKind::Open);
@@ -1441,7 +1479,8 @@ impl GoLoGoApp {
         let scroll_to_error = std::mem::take(&mut self.scroll_to_error);
 
         egui::ScrollArea::both().auto_shrink(false).show(ui, |ui| {
-            let output = egui::TextEdit::multiline(&mut self.code)
+            let mut buffer = editing::CodeBuffer::new(ui.ctx(), &mut self.code);
+            let output = egui::TextEdit::multiline(&mut buffer)
                 .id(id)
                 .code_editor()
                 .desired_width(f32::INFINITY)
@@ -1492,8 +1531,9 @@ impl GoLoGoApp {
             .show(ui, |ui| {
                 let id = input_editor_id();
                 handle_tab_keys(ui.ctx(), id, &mut self.input);
+                let mut buffer = editing::CodeBuffer::new(ui.ctx(), &mut self.input);
                 ui.add(
-                    egui::TextEdit::multiline(&mut self.input)
+                    egui::TextEdit::multiline(&mut buffer)
                         .id(id)
                         .code_editor()
                         .desired_width(f32::INFINITY)
@@ -1883,6 +1923,69 @@ mod tests {
     const TWO_SECONDS: &str = "speed 100\nfd 100\nrt 90\nfd 100\nprint 7\n";
 
     #[test]
+    fn scripts_save_recordings_with_computed_filenames() {
+        let dir = TempDir::new("computed-recording-filename");
+        let mut h = Harness::new();
+        h.app.current_file = Some(dir.0.join("figure.glg"));
+        h.run(concat!(
+            "N = 100\nk = 3\n",
+            "filename = str(\"figure_\", N, \"_\", k, \".svg\")\n",
+            "record filename:\n  fd 10\n",
+        ));
+        let svg = std::fs::read_to_string(dir.0.join("figure_100_3.svg")).unwrap();
+        assert!(svg.starts_with("<svg"));
+    }
+
+    #[test]
+    fn enter_auto_indents_both_editors_and_ctrl_enter_runs_the_code() {
+        for (mode, id) in [
+            (Mode::Script, code_editor_id()),
+            (Mode::Interactive, input_editor_id()),
+        ] {
+            let mut h = Harness::new();
+            h.app.mode = mode;
+            h.frame(0.0);
+            h.ctx.memory_mut(|m| m.request_focus(id));
+            let enter = |modifiers| egui::Event::Key {
+                key: Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers,
+            };
+
+            h.frame_with_events(
+                0.01,
+                1600.0,
+                vec![
+                    egui::Event::Text("repeat 3:".into()),
+                    enter(Modifiers::NONE),
+                    egui::Event::Text("repeat 2: # nested".into()),
+                    enter(Modifiers::NONE),
+                    egui::Event::Text("fd 10 # comment ending in a colon:".into()),
+                    enter(Modifiers::NONE),
+                ],
+            );
+            let text = match mode {
+                Mode::Script => &h.app.code,
+                Mode::Interactive => &h.app.input,
+            };
+            assert_eq!(
+                text,
+                "repeat 3:\n  repeat 2: # nested\n    fd 10 # comment ending in a colon:\n    "
+            );
+
+            h.frame_with_events(
+                0.01,
+                1600.0,
+                vec![enter(Modifiers::CTRL | Modifiers::COMMAND)],
+            );
+            h.frame(0.1);
+            assert_eq!(h.app.canvas.drawings.len(), 6);
+        }
+    }
+
+    #[test]
     fn the_statement_limit_button_switches_both_modes() {
         const SOURCE: &str = "repeat 5000000:\n  pu\nprint 7\n";
         let mut h = Harness::new();
@@ -2128,6 +2231,75 @@ mod tests {
     }
 
     #[test]
+    fn new_button_clears_editor_detaches_file_and_protects_unsaved_changes() {
+        let dir = TempDir::new("new-script");
+        let file = dir.0.join("mine.glg");
+        std::fs::write(&file, "fd 50\n").unwrap();
+        let mut h = Harness::new();
+        let ctx = h.ctx.clone();
+        assert!(h.app.open_path(&file));
+        h.app.error_line = Some(1);
+
+        // Click "New" in the Script toolbar when there are no unsaved changes.
+        let width = 800.0;
+        let output = h.frame_with_events(0.0, width, Vec::new());
+        let pos = output
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                Shape::Text(text) if text.galley.text() == "New" => {
+                    Some(text.visual_bounding_rect().center())
+                }
+                _ => None,
+            })
+            .expect("New button is missing");
+        let pointer_button = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        h.frame_with_events(
+            0.01,
+            width,
+            vec![egui::Event::PointerMoved(pos), pointer_button(true)],
+        );
+        h.frame_with_events(0.01, width, vec![pointer_button(false)]);
+
+        assert!(h.app.confirm.is_none());
+        assert!(h.app.code.is_empty());
+        assert!(h.app.current_file.is_none());
+        assert!(h.app.error_line.is_none());
+        assert!(!h.app.is_dirty());
+
+        // With unsaved changes, New asks first.
+        assert!(h.app.open_path(&file));
+        h.app.code = "fd 99\n".into();
+        h.app.request(&ctx, Pending::New);
+        assert!(h.app.confirm.is_some());
+        h.frame(0.1); // draws confirmation modal
+        h.app.answer(&ctx, Answer::Cancel);
+        assert_eq!(h.app.code, "fd 99\n");
+        assert_eq!(h.app.current_file.as_deref(), Some(file.as_path()));
+
+        // Answering Save saves the current file, then clears and detaches.
+        h.app.request(&ctx, Pending::New);
+        h.app.answer(&ctx, Answer::Save);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "fd 99\n");
+        assert!(h.app.code.is_empty());
+        assert!(h.app.current_file.is_none());
+        assert!(!h.app.is_dirty());
+
+        // Answering Don't save discards unsaved changes and detaches.
+        h.app.code = "rt 45\n".into();
+        h.app.request(&ctx, Pending::New);
+        h.app.answer(&ctx, Answer::DontSave);
+        assert!(h.app.code.is_empty());
+        assert!(h.app.current_file.is_none());
+        assert!(!h.app.is_dirty());
+    }
+
+    #[test]
     fn a_mistake_in_interactive_mode_keeps_what_was_typed() {
         let mut h = Harness::new();
         let ctx = h.ctx.clone();
@@ -2207,8 +2379,9 @@ mod tests {
             ]
         );
         assert_eq!(canvas.bounds(), (-15.0, -17.0, 6.0, 14.0));
+        h.frame(0.2);
         assert_eq!(
-            canvas.pose,
+            h.app.canvas.pose,
             Pose {
                 x: 3.0,
                 y: 2.0,
@@ -2218,6 +2391,29 @@ mod tests {
         assert_eq!(h.app.interp.speed, 10.0);
         h.frame(1.0);
         assert!(h.app.canvas.drawings.is_empty());
+        assert!(h.app.playback.is_none());
+    }
+
+    #[test]
+    fn the_turtle_animates_with_the_pen_up_and_starts_the_line_at_its_destination() {
+        let mut h = Harness::new();
+        h.run("speed 100\npu\nfd 100\npd\nfd 100\n");
+
+        h.frame(0.5);
+        let move_in_progress = h.app.playback.as_ref().unwrap().in_progress.unwrap();
+        assert_eq!(move_in_progress.end_point(), (0.0, 50.0));
+        assert!(move_in_progress.stroke.is_none());
+        assert!(h.app.canvas.drawings.is_empty());
+
+        h.frame(0.75);
+        let line_in_progress = h.app.playback.as_ref().unwrap().in_progress.unwrap();
+        assert_eq!(line_in_progress.from, (0.0, 100.0));
+        assert_eq!(line_in_progress.end_point(), (0.0, 125.0));
+        assert!(line_in_progress.stroke.is_some());
+
+        h.frame(0.75);
+        assert_eq!(h.app.canvas.drawings.len(), 1);
+        assert_eq!(h.app.canvas.pose.y, 200.0);
         assert!(h.app.playback.is_none());
     }
 

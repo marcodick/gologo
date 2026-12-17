@@ -1,0 +1,35 @@
+N = 6
+maxside = 400
+spd = 1000
+pensize 2
+
+proc loop(x,n):
+  if n>=0:
+    repeat 3:
+      speed spd
+      pu
+      fd 2*x
+      rt 120
+      fd x
+      rt 120
+      pd
+      rgb(mod(612*n,251), mod(721*n,251), mod(831*n,251))
+      fd x
+      rt 120
+      loop(x/2,n-1)
+      pu
+      fd x
+      rt 120
+
+ht
+rt 30
+speed spd
+timelimit 200
+
+record "sierpinski.svg":
+  rgb(mod(612*N,251), mod(721*N,251), mod(831*N,251))
+  repeat 3:
+    fd maxside
+    rt 120
+  pu
+  loop(maxside/2,N-1)

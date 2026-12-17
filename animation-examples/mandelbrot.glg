@@ -6,19 +6,19 @@
 func determine_color(cr,ci):
   zr = 0.0
   zi = 0.0
-  limit = 20
   count_violate = 0
 
-  while ((count_violate <= 1) and (limit>=0)):
+  for limit from 20 to 0 step -1:
     tmpr = zr * zr - zi * zi + cr
     tmpi = 2 * zr * zi + ci
     zr = tmpr
     zi = tmpi
     if (zr * zr + zi * zi) >= 4.0:
       count_violate = count_violate + 1
-    limit = limit - 1
+      if count_violate == 2:
+        break
 
-  return limit+1
+  return limit
 
 instant
 ht
@@ -34,12 +34,10 @@ right = maxx / delta
 bottom = miny / delta
 top = maxy / delta
 
-cur_y = bottom
-while cur_y <= top:
+for cur_y from bottom to top:
   cur_shade = -1
-  cur_x = left
 
-  while cur_x <= right:
+  for cur_x from left to right:
     next_shade = determine_color(cur_x*delta, cur_y*delta)
     if next_shade == cur_shade:
       center_x = center_x + 1
@@ -51,11 +49,9 @@ while cur_y <= top:
       center_x = cur_x*2
       w = 3
       cur_shade = next_shade
-    cur_x = cur_x + 1
 
   rgb(128 + 127 * sin(cur_shade*10), 128 + 127 * sin(cur_shade*10+60), 128 + 127 * sin(cur_shade*10+240))
   filledrectangle(center_x, cur_y*2, w, 3)
-  cur_y = cur_y + 1
 
 record "mandelbrot.svg":
   ht

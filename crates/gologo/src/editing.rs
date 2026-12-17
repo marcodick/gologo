@@ -1,11 +1,79 @@
-//! Tab / Shift+Tab in the code editors: indent or dedent by two spaces, for
-//! the cursor's line or for every selected line (like a normal code editor).
+//! Indentation in the code editors. Enter continues the current indentation,
+//! and Tab / Shift+Tab indent or dedent by two spaces.
 //!
 //! Positions are *character* indices into the text, as in egui.
+
+use std::{any::TypeId, ops::Range};
+
+use eframe::egui::{self, Event, Key, Modifiers, TextBuffer, text::CharIndex};
+use gologo_core::lexer::{Tok, tokenize};
 
 /// One indent level.
 pub const INDENT: &str = "  ";
 const INDENT_LEN: usize = 2;
+
+/// Extends egui's newline insertion so the indent is part of the same edit.
+pub struct CodeBuffer<'a> {
+    text: &'a mut String,
+    auto_indent: bool,
+}
+
+impl<'a> CodeBuffer<'a> {
+    pub fn new(ctx: &egui::Context, text: &'a mut String) -> Self {
+        let auto_indent = ctx.input(|i| {
+            i.events.iter().any(|event| {
+                matches!(event, Event::Key { key: Key::Enter, pressed: true, modifiers, .. }
+                    if modifiers.matches_logically(Modifiers::NONE))
+            })
+        });
+        Self { text, auto_indent }
+    }
+}
+
+impl TextBuffer for CodeBuffer<'_> {
+    fn is_mutable(&self) -> bool {
+        true
+    }
+
+    fn as_str(&self) -> &str {
+        self.text.as_str()
+    }
+
+    fn insert_text(&mut self, text: &str, char_index: CharIndex) -> usize {
+        if self.auto_indent && text == "\n" {
+            let pos = self.text.byte_index_from_char_index(char_index).0;
+            let indent = next_line_indent(&self.text[..pos]);
+            let newline = format!("\n{}", " ".repeat(indent));
+            self.text.insert_str(pos, &newline);
+            1 + indent
+        } else {
+            self.text.insert_text(text, char_index)
+        }
+    }
+
+    fn delete_char_range(&mut self, char_range: Range<CharIndex>) {
+        self.text.delete_char_range(char_range);
+    }
+
+    fn type_id(&self) -> TypeId {
+        TypeId::of::<CodeBuffer<'static>>()
+    }
+}
+
+fn next_line_indent(before_cursor: &str) -> usize {
+    let line = before_cursor.rsplit('\n').next().unwrap_or_default();
+    let indent = line.bytes().take_while(|&byte| byte == b' ').count();
+    // The lexer distinguishes a block colon from colons inside strings or comments.
+    let opens_block = line.contains(':')
+        && tokenize(line).is_ok_and(|tokens| {
+            tokens
+                .iter()
+                .take_while(|token| token.tok != Tok::Newline)
+                .last()
+                .is_some_and(|token| token.tok == Tok::Colon)
+        });
+    indent + if opens_block { INDENT_LEN } else { 0 }
+}
 
 /// Result of an edit: the new text and the new `(primary, secondary)` cursor
 /// positions (the moving end and the anchored end of the selection).

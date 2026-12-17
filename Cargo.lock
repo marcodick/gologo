@@ -874,7 +874,7 @@ dependencies = [
 
 [[package]]
 name = "gologo"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "eframe",
  "gologo-core",
@@ -883,7 +883,7 @@ dependencies = [
 
 [[package]]
 name = "gologo-core"
-version = "1.1.0"
+version = "1.2.0"
 
 [[package]]
 name = "guillotiere"

@@ -162,7 +162,13 @@ impl Canvas {
                 };
             }
             Op::DrawShape(shape) => self.drawings.push(Drawing::Shape(*shape)),
-            Op::Pose { x, y, heading } => {
+            Op::Pose { x, y, heading }
+            | Op::Move {
+                x2: x,
+                y2: y,
+                heading,
+                ..
+            } => {
                 self.pose = Pose {
                     x: *x,
                     y: *y,
